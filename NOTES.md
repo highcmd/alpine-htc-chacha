@@ -315,3 +315,18 @@ acpuclock-arm11.c, PLL2 at 800 MHz), scaling_min 245760, default governor Smarta
 GOVERNOR, MAX_FREQ; empty = leave) and chacha-config "c) CPU speed". Overclocking above
 800 MHz would need a kernel table change (the non-turbo msm7227_tbl reaches 864 MHz via PLL0);
 not done. Load average ~5 is D-state kernel threads (rpc, audio), not CPU use.
+
+## Doom (2026-10-29)
+
+fbDOOM (maximevince/fbDOOM @e52885f) + config/fbdoom-chacha.patch:
+- msm_fb shows only what a pan (FBIOPAN_DISPLAY) sends; write() to /dev/fb0 never reaches the
+  panel. The patch mmaps the fb, draws into the hidden page (yres_virtual = 640) and pans.
+- Nearest-neighbour 320x200 → 480x300, palette in the fb layout (R at offset 0).
+- K_MEDIUMRAW: codes ≥ 128 (SYM 183, green call 231) arrive as 3 bytes; decoded. SYM = fire,
+  green = Escape, red call (107) = Alt/strafe, FN (56) + w e r s d f z = '1'..'7', , . = strafe.
+  A key is released as what it was pressed as (FN may change in between).
+- KD_GRAPHICS while playing; keyboard mode, KD_TEXT and pan restored by atexit and on
+  SIGSEGV/TERM/HUP/ABRT. Backspace no longer quits. I_Quit now exits. Config/saves in
+  $HOME/.fbdoom (was /mnt).
+- Built without root: QEMU_LD_PREFIX=chroot qemu-arm-static chroot/usr/bin/gcc (no make).
+- IWAD: Doom 1.9 shareware from Debian's doom-wad-shareware (md5 f0cefca4…). Freedoom also works.

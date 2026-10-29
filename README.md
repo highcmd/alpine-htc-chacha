@@ -22,7 +22,7 @@ kernel build and initramfs.
 | WiFi | BCM4329, 2.4 GHz, WPA/WPA2-PSK and open networks, scan/connect menu |
 | USB | RNDIS network: phone `172.16.42.1`, computer `172.16.42.2`, SSH by key, NAT for internet |
 | Power | battery voltage, screen/keyboard backlight off when idle, power key: screen off / hold 3 s to power off |
-| Other | CPU speed (245-800 MHz, governor), vibration motor; bonus: Cataclysm: DDA 0.D builds and runs (see the end) |
+| Other | CPU speed (245-800 MHz, governor), vibration motor; bonus: Doom and Cataclysm: DDA 0.D (see the end) |
 | Not working | touchscreen input (except the four keys), audio, telephony, GPS, camera, 5 GHz, RTC (clock comes from NTP) |
 
 ## Before you start
@@ -216,11 +216,12 @@ reconnaissance in [recon/SUMMARY.md](recon/SUMMARY.md).
 
 ```
 scripts/chacha-install.sh   guided installation (start here)
-scripts/                    fetch, build-kernel, build-bootimg, build-rootfs, write-sd, build-cdda
+scripts/                    fetch, build-kernel, build-bootimg, build-rootfs, write-sd, build-cdda, build-doom
 kernel/                     patch and .config for Marvellousteam/android_kernel_htc_msm7227@kk
 initramfs/                  /init and the initramfs file list
 config/rootfs-overlay/      files copied onto the rootfs (OpenRC services, chacha-config, ...)
 config/gen-keymap.py        console keymap generator
+config/fbdoom-chacha.patch  fbDOOM changes for the ChaCha (screen, keys)
 config/host-usb-nat.sh      internet for the phone through the computer
 tools-src/                  chacha-idle, chacha-touchkeys, wlpriv, reboot-bootloader (C)
 recon/                      what the phone reported under Android (no identifying data)
@@ -233,7 +234,40 @@ its IMEI, serial number and MAC address) are in `.gitignore`.
 ## License
 
 MIT (see [LICENSE](LICENSE)), except `kernel/`, which is a patch and configuration for the
-Linux kernel and is GPL-2.0 like the kernel (see [kernel/LICENSE](kernel/LICENSE)).
+Linux kernel and is GPL-2.0 like the kernel (see [kernel/LICENSE](kernel/LICENSE)), and
+`config/fbdoom-chacha.patch`, which is GPL-2.0 like fbDOOM.
+
+## Bonus: Doom
+
+![Doom on the ChaCha](doom-chacha.png)
+
+[fbDOOM](https://github.com/maximevince/fbDOOM) draws straight to the framebuffer, so no X
+or SDL is needed. `config/fbdoom-chacha.patch` makes it fill the screen (480×300), updates the
+panel by panning (msm_fb ignores plain writes), uses the ChaCha's keys and restores the console
+on exit. `scripts/build-doom.sh` compiles it with the armhf chroot of the Cataclysm build
+(qemu, no root, a minute) and fetches the freely distributable Doom 1.9 shareware `doom1.wad`.
+
+```sh
+scp out/fbdoom root@172.16.42.1:/usr/local/bin/
+ssh root@172.16.42.1 mkdir -p /usr/share/games/doom
+scp out/doom1.wad root@172.16.42.1:/usr/share/games/doom/
+```
+
+Run `doom` on the console (over SSH it opens a free virtual terminal and switches to it).
+Other IWADs in `/usr/share/games/doom` work too: `doom freedoom1.wad` (`apk add freedoom`).
+
+| Key | Action |
+|---|---|
+| arrows | move and turn |
+| SYM | fire |
+| Space | use (doors, switches) |
+| Shift | run |
+| red call + arrows | strafe; `,` and `.` strafe too |
+| FN + w e r s d f z | weapons 1–7 (the digits printed on those keys) |
+| Tab | map |
+| green call | menu; Enter selects, `y` confirms quitting |
+
+There is no sound (the phone has no ALSA driver, see the audio notes in NOTES.md).
 
 ## Bonus: Cataclysm: Dark Days Ahead
 

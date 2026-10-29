@@ -1,0 +1,484 @@
+diff --git a/fbdoom/i_input_tty.c b/fbdoom/i_input_tty.c
+index 95e1b60..3ad2ebb 100644
+--- a/fbdoom/i_input_tty.c
++++ b/fbdoom/i_input_tty.c
+@@ -37,6 +37,7 @@
+ #include "i_system.h"
+ #include "i_swap.h"
+ #include "i_timer.h"
++#include <signal.h>
+ #include "i_video.h"
+ #include "i_scale.h"
+ #include "m_argv.h"
+@@ -255,23 +256,30 @@ static int old_mode = -1;
+ static struct termios old_term;
+ static int kb = -1; /* keyboard file descriptor */
+ 
++static int old_kdmode = -1;
++
+ void kbd_shutdown(void)
+ {
++    if (old_kdmode != -1)
++        ioctl(kb, KDSETMODE, old_kdmode);
++    old_kdmode = -1;
+     /* Shut down nicely. */
+ 
+     printf("Cleaning up.\n");
+     fflush(stdout);
+ 
+-    printf("Exiting normally.\n");
+     if (old_mode != -1) {
+         ioctl(kb, KDSKBMODE, old_mode);
+         tcsetattr(kb, 0, &old_term);
+     }
++    old_mode = -1;
++}
+ 
+-    if (kb > 3)
+-        close(kb);
+-
+-    exit(0);
++static void kbd_signal(int sig)
++{
++    kbd_shutdown();
++    signal(sig, SIG_DFL);
++    raise(sig);
+ }
+ 
+ static int kbd_init(void)
+@@ -289,7 +297,7 @@ static int kbd_init(void)
+        from a VT. */
+     for (i = 0; files_to_try[i] != NULL; i++) {
+         /* Try to open the file. */
+-        kb = open(files_to_try[i], O_RDONLY);
++        kb = open(files_to_try[i], O_RDWR);
+         if (kb < 0) continue;
+         /* See if this is valid for our purposes. */
+         if (tty_is_kbd(kb)) {
+@@ -349,47 +357,94 @@ static int kbd_init(void)
+         kbd_shutdown();
+     }
+ 
++    /* the console must not draw over the game */
++    if (ioctl(kb, KDGETMODE, &old_kdmode) != 0 || ioctl(kb, KDSETMODE, KD_GRAPHICS) != 0)
++        old_kdmode = -1;
++    atexit(kbd_shutdown);
++    signal(SIGSEGV, kbd_signal);
++    signal(SIGTERM, kbd_signal);
++    signal(SIGHUP, kbd_signal);
++    signal(SIGABRT, kbd_signal);
++
+     /* Put in non-blocking mode */
+     flags = fcntl(kb, F_GETFL, 0);
+     fcntl(kb, F_SETFL, flags | O_NONBLOCK);
+ 
+-    printf("Ready to read keycodes. Press Backspace to exit.\n");
++    printf("Ready to read keycodes.\n");
+ 
+     return 0;
+ }
+ 
+-int kbd_read(int *pressed, unsigned char *key)
++/* K_MEDIUMRAW: one byte per event (bit 7 = release, low 7 = keycode); codes of
++   128 and above come as three bytes: release|0, 0x80|code>>7, 0x80|(code&0x7f).
++   The ChaCha's SYM (183) and green call (231) keys are such codes. */
++int kbd_read(int *pressed, int *key)
+ {
++    static int ext = 0, ext_rel = 0, ext_code = 0;
+     unsigned char data;
+ 
+-    if (read(kb, &data, 1) < 1) {
+-        return 0;
++    while (read(kb, &data, 1) == 1) {
++        if (ext == 0 && (data & 0x7F) == 0) {
++            ext = 1;
++            ext_rel = data & 0x80;
++            continue;
++        }
++        if (ext == 1) {
++            ext_code = (data & 0x7F) << 7;
++            ext = 2;
++            continue;
++        }
++        if (ext == 2) {
++            ext = 0;
++            *pressed = ext_rel != 0;
++            *key = ext_code | (data & 0x7F);
++            return 1;
++        }
++        *pressed = (data & 0x80) == 0x80;
++        *key = data & 0x7F;
++        return 1;
+     }
++    return 0;
++}
+ 
+-    *pressed = (data & 0x80) == 0x80;
+-    *key = data & 0x7F;
+-
+-    /* Print the keycode. The top bit is the pressed/released
+-       flag, and the lower seven are the keycode. */
+-    //printf("%s: 0x%2X (%i)\n", *pressed ? "Released" : " Pressed", (unsigned int)*key, (unsigned int)*key);
++/* HTC ChaCha keys (Linux keycodes) */
++#define CHACHA_FN	56	/* FN: FN+w e r s d f z = weapons 1-7, as printed */
++#define CHACHA_SYM	183	/* fire */
++#define CHACHA_GREEN	231	/* green call: menu (Escape) */
++#define CHACHA_RED	107	/* red call: strafe modifier (Alt) */
+ 
+-    return 1;
+-}
++static int fn_down = 0;
+ 
+-static unsigned char TranslateKey(unsigned char key)
++static unsigned char TranslateKey(int key)
+ {
++    switch (key) {
++    case CHACHA_SYM: return KEY_FIRE;
++    case CHACHA_GREEN: return KEY_ESCAPE;
++    case CHACHA_RED: return KEY_RALT;
++    case CHACHA_FN: return 0;
++    case 0x33: return fn_down ? ',' : KEY_STRAFE_L;	/* , */
++    case 0x34: return fn_down ? '.' : KEY_STRAFE_R;	/* . */
++    }
++    if (fn_down) {
++        switch (key) {
++        case 0x11: return '1';	/* w */
++        case 0x12: return '2';	/* e */
++        case 0x13: return '3';	/* r */
++        case 0x1f: return '4';	/* s */
++        case 0x20: return '5';	/* d */
++        case 0x21: return '6';	/* f */
++        case 0x2c: return '7';	/* z */
++        }
++    }
+     if (key < sizeof(at_to_doom))
+         return at_to_doom[key];
+     else
+         return 0x0;
+-
+-    //default:
+-    //  return tolower(key);
+ }
+ 
+ // Get the equivalent ASCII (Unicode?) character for a keypress.
+ 
+-static unsigned char GetTypedChar(unsigned char key)
++static unsigned char GetTypedChar(int key)
+ {
+     key = TranslateKey(key);
+ 
+@@ -410,7 +465,7 @@ static unsigned char GetTypedChar(unsigned char key)
+     return key;
+ }
+ 
+-static void UpdateShiftStatus(int pressed, unsigned char key)
++static void UpdateShiftStatus(int pressed, int key)
+ {
+     int change;
+ 
+@@ -428,67 +483,38 @@ static void UpdateShiftStatus(int pressed, unsigned char key)
+ 
+ void I_GetEvent(void)
+ {
++    /* a key is released as what it was pressed as, even if FN changed since */
++    static unsigned char down_as[256];
+     event_t event;
+     int pressed;
+-    unsigned char key;
++    int key;
+ 
+-    // put event-grabbing stuff in here
+-    
+     while (kbd_read(&pressed, &key))
+     {
+-        if (key == 0x0E) {
+-            kbd_shutdown();
+-            I_Quit();
+-        }
++        if (key > 255)
++            continue;
++        if (key == CHACHA_FN)
++            fn_down = !pressed;
+ 
+         UpdateShiftStatus(pressed, key);
+ 
+-        // process event
+-        
++        // "pressed" is the release bit of the keycode
+         if (!pressed)
+         {
+-            // data1 has the key pressed, data2 has the character
+-            // (shift-translated, etc)
+             event.type = ev_keydown;
+-            event.data1 = TranslateKey(key);
++            event.data1 = down_as[key] = TranslateKey(key);
+             event.data2 = GetTypedChar(key);
+-
+-            if (event.data1 != 0)
+-            {
+-                D_PostEvent(&event);
+-            }
+         }
+         else
+         {
+             event.type = ev_keyup;
+-            event.data1 = TranslateKey(key);
+-
+-            // data2 is just initialized to zero for ev_keyup.
+-            // For ev_keydown it's the shifted Unicode character
+-            // that was typed, but if something wants to detect
+-            // key releases it should do so based on data1
+-            // (key ID), not the printable char.
+-
++            event.data1 = down_as[key];
+             event.data2 = 0;
+-
+-            if (event.data1 != 0)
+-            {
+-                D_PostEvent(&event);
+-            }
+-            break;
++            down_as[key] = 0;
+         }
++        if (event.data1 != 0)
++            D_PostEvent(&event);
+     }
+-
+-
+-                /*
+-            case SDL_MOUSEMOTION:
+-                event.type = ev_mouse;
+-                event.data1 = mouse_button_state;
+-                event.data2 = AccelerateMouse(sdlevent.motion.xrel);
+-                event.data3 = -AccelerateMouse(sdlevent.motion.yrel);
+-                D_PostEvent(&event);
+-                break;
+-                */
+ }
+ 
+ void I_InitInput(void)
+diff --git a/fbdoom/i_system.c b/fbdoom/i_system.c
+index 5d00091..3801b10 100644
+--- a/fbdoom/i_system.c
++++ b/fbdoom/i_system.c
+@@ -259,9 +259,9 @@ void I_Quit (void)
+ 
+ #if ORIGCODE
+     SDL_Quit();
++#endif
+ 
+     exit(0);
+-#endif
+ }
+ 
+ #if !defined(_WIN32) && !defined(__MACOSX__)
+diff --git a/fbdoom/i_video_fbdev.c b/fbdoom/i_video_fbdev.c
+index c6e5925..8fb9a26 100644
+--- a/fbdoom/i_video_fbdev.c
++++ b/fbdoom/i_video_fbdev.c
+@@ -35,6 +35,7 @@ rcsid[] = "$Id: i_x.c,v 1.6 1997/02/03 22:45:10 b1 Exp $";
+ 
+ #include "tables.h"
+ #include "doomkeys.h"
++#include "i_system.h"
+ 
+ #include <stdbool.h>
+ #include <stdlib.h>
+@@ -47,6 +48,7 @@ rcsid[] = "$Id: i_x.c,v 1.6 1997/02/03 22:45:10 b1 Exp $";
+ #include <sys/socket.h>
+ #include <linux/fb.h>
+ #include <sys/ioctl.h>
++#include <sys/mman.h>
+ 
+ //#define CMAP256
+ 
+@@ -158,6 +160,51 @@ void cmap_to_fb(uint8_t * out, uint8_t * in, int in_pixels)
+     }
+ }
+ 
++/* HTC ChaCha (msm_fb, 480x320, 32 bpp, two pages): the 320x200 picture is
++   scaled to the full width (480x300) with nearest-neighbour sampling. */
++static struct fb_fix_screeninfo fb_fix;
++static byte *fb_mem;
++static int fb_pages, fb_page, fb_old_yoffset;
++static int out_w, out_h, out_x, out_y;
++static int *x_src;
++static uint32_t pal32[256];
++
++static void fb_restore(void)
++{
++    fb.yoffset = fb_old_yoffset;
++    ioctl(fd_fb, FBIOPAN_DISPLAY, &fb);
++}
++
++static void fb_setup(void)
++{
++    int x;
++
++    if (fb.bits_per_pixel != 32 || ioctl(fd_fb, FBIOGET_FSCREENINFO, &fb_fix) != 0)
++        I_Error("fbdev: only 32 bpp framebuffers are supported");
++    fb_mem = mmap(NULL, fb_fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd_fb, 0);
++    if (fb_mem == MAP_FAILED)
++        I_Error("fbdev: mmap failed");
++    fb_pages = fb.yres_virtual >= 2 * fb.yres &&
++               fb_fix.smem_len >= 2 * fb.yres * fb_fix.line_length ? 2 : 1;
++    fb_old_yoffset = fb.yoffset;
++    fb_page = fb_pages > 1 && fb.yoffset == 0;
++    memset(fb_mem, 0, fb_pages * fb.yres * fb_fix.line_length);
++    atexit(fb_restore);
++
++    out_w = fb.xres;
++    out_h = SCREENHEIGHT * out_w / SCREENWIDTH;
++    if (out_h > fb.yres) {
++        out_h = fb.yres;
++        out_w = SCREENWIDTH * out_h / SCREENHEIGHT;
++    }
++    out_x = (fb.xres - out_w) / 2;
++    out_y = (fb.yres - out_h) / 2;
++    x_src = malloc(out_w * sizeof(*x_src));
++    for (x = 0; x < out_w; x++)
++        x_src[x] = x * SCREENWIDTH / out_w;
++    printf("I_InitGraphics: %dx%d at %d,%d, %d page(s)\n", out_w, out_h, out_x, out_y, fb_pages);
++}
++
+ void I_InitGraphics (void)
+ {
+     int i;
+@@ -183,23 +230,10 @@ void I_InitGraphics (void)
+     printf("I_InitGraphics: DOOM screen size: w x h: %d x %d\n", SCREENWIDTH, SCREENHEIGHT);
+ 
+ 
+-    i = M_CheckParmWithArgs("-scaling", 1);
+-    if (i > 0) {
+-        i = atoi(myargv[i + 1]);
+-        fb_scaling = i;
+-        printf("I_InitGraphics: Scaling factor: %d\n", fb_scaling);
+-    } else {
+-        fb_scaling = fb.xres / SCREENWIDTH;
+-        if (fb.yres / SCREENHEIGHT < fb_scaling)
+-            fb_scaling = fb.yres / SCREENHEIGHT;
+-        printf("I_InitGraphics: Auto-scaling factor: %d\n", fb_scaling);
+-    }
+-
+-
+     /* Allocate screen to draw to */
+ 	I_VideoBuffer = (byte*)Z_Malloc (SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);  // For DOOM to draw on
+-	I_VideoBuffer_FB = (byte*)malloc(fb.xres * fb.yres * (fb.bits_per_pixel/8));     // For a single write() syscall to fbdev
+ 
++    fb_setup();
+ 	screenvisible = true;
+ 
+     extern int I_InitInput(void);
+@@ -209,7 +243,6 @@ void I_InitGraphics (void)
+ void I_ShutdownGraphics (void)
+ {
+ 	Z_Free (I_VideoBuffer);
+-	free(I_VideoBuffer_FB);
+ }
+ 
+ void I_StartFrame (void)
+@@ -402,48 +435,29 @@ void I_UpdateNoBlit (void)
+ 
+ void I_FinishUpdate (void)
+ {
+-    int y;
+-    int x_offset, y_offset, x_offset_end;
+-    unsigned char *line_in, *line_out;
+-
+-    /* Offsets in case FB is bigger than DOOM */
+-    /* 600 = fb heigt, 200 screenheight */
+-    /* 600 = fb heigt, 200 screenheight */
+-    /* 2048 =fb width, 320 screenwidth */
+-    y_offset     = (((fb.yres - (SCREENHEIGHT * fb_scaling)) * fb.bits_per_pixel/8)) / 2;
+-    x_offset     = (((fb.xres - (SCREENWIDTH  * fb_scaling)) * fb.bits_per_pixel/8)) / 2; // XXX: siglent FB hack: /4 instead of /2, since it seems to handle the resolution in a funny way
+-    //x_offset     = 0;
+-    x_offset_end = ((fb.xres - (SCREENWIDTH  * fb_scaling)) * fb.bits_per_pixel/8) - x_offset;
+-
+-    /* DRAW SCREEN */
+-    line_in  = (unsigned char *) I_VideoBuffer;
+-    line_out = (unsigned char *) I_VideoBuffer_FB;
+-
+-    y = SCREENHEIGHT;
+-
+-    while (y--)
+-    {
+-        int i;
+-        for (i = 0; i < fb_scaling; i++) {
+-            line_out += x_offset;
+-#ifdef CMAP256
+-            for (fb_scaling == 1) {
+-                memcpy(line_out, line_in, SCREENWIDTH); /* fb_width is bigger than Doom SCREENWIDTH... */
+-            } else {
+-                //XXX FIXME fb_scaling support!
+-            }
+-#else
+-            //cmap_to_rgb565((void*)line_out, (void*)line_in, SCREENWIDTH);
+-            cmap_to_fb((void*)line_out, (void*)line_in, SCREENWIDTH);
+-#endif
+-            line_out += (SCREENWIDTH * fb_scaling * (fb.bits_per_pixel/8)) + x_offset_end;
++    uint32_t *page, *row, *prev = NULL;
++    int x, y, sy, last_sy = -1;
++
++    /* draw into the hidden page, then pan to it: msm_fb only sends the
++       framebuffer to the panel on a pan, not on plain writes */
++    page = (uint32_t *)(fb_mem + (fb_page ? fb.yres : 0) * fb_fix.line_length);
++    for (y = 0; y < out_h; y++) {
++        row = (uint32_t *)((byte *)page + (out_y + y) * fb_fix.line_length) + out_x;
++        sy = y * SCREENHEIGHT / out_h;
++        if (sy == last_sy) {
++            memcpy(row, prev, out_w * 4);
++        } else {
++            byte *in = I_VideoBuffer + sy * SCREENWIDTH;
++            for (x = 0; x < out_w; x++)
++                row[x] = pal32[in[x_src[x]]];
+         }
+-        line_in += SCREENWIDTH;
++        prev = row;
++        last_sy = sy;
+     }
+-
+-    /* Start drawing from y-offset */
+-    lseek(fd_fb, y_offset * fb.xres, SEEK_SET);
+-    write(fd_fb, I_VideoBuffer_FB, (SCREENHEIGHT * fb_scaling * (fb.bits_per_pixel/8)) * fb.xres); /* draw only portion used by doom + x-offsets */
++    fb.yoffset = fb_page ? fb.yres : 0;
++    ioctl(fd_fb, FBIOPAN_DISPLAY, &fb);
++    if (fb_pages > 1)
++        fb_page ^= 1;
+ }
+ 
+ //
+@@ -489,6 +503,11 @@ void I_SetPalette (byte* palette)
+         colors[i].b = gammatable[usegamma][*palette++];
+     }
+ 
++    for (i = 0; i < 256; ++i)
++        pal32[i] = (uint32_t)colors[i].r << fb.red.offset |
++                   (uint32_t)colors[i].g << fb.green.offset |
++                   (uint32_t)colors[i].b << fb.blue.offset;
++
+     /* Set new color map in kernel framebuffer driver */
+     //XXX FIXME ioctl(fd_fb, IOCTL_FB_PUTCMAP, colors);
+ }
+diff --git a/fbdoom/m_config.c b/fbdoom/m_config.c
+index 31ac7a6..4c7c1c5 100644
+--- a/fbdoom/m_config.c
++++ b/fbdoom/m_config.c
+@@ -2051,8 +2051,7 @@ static char *GetDefaultConfigDir(void)
+     char *homedir;
+     char *result;
+ 
+-    // frosted HACK - homedir = getenv("HOME");
+-    homedir = "/mnt";
++    homedir = getenv("HOME");
+ 
+     if (homedir != NULL)
+     {
+@@ -2060,7 +2059,7 @@ static char *GetDefaultConfigDir(void)
+         // homedir
+ 
+         result = M_StringJoin(homedir, DIR_SEPARATOR_S,
+-                              "." PACKAGE_TARNAME, DIR_SEPARATOR_S, NULL);
++                              ".fbdoom", DIR_SEPARATOR_S, NULL);
+ 
+         return result;
+     }

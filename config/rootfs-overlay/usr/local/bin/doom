@@ -1,0 +1,17 @@
+#!/bin/sh
+# doom [WAD] [fbdoom options]: Doom on the console; WAD defaults to the
+# shareware doom1.wad (any IWAD in /usr/share/games/doom works).
+# Over SSH it starts on a free virtual terminal and switches the screen to it.
+WADS=/usr/share/games/doom
+wad=doom1.wad
+case $1 in *.wad) wad=$1; shift ;; esac
+[ -f $WADS/$wad ] || { echo "no $WADS/$wad (scripts/build-doom.sh fetches doom1.wad)"; exit 1; }
+case $(tty) in
+/dev/tty[0-9]*)
+	vt=$(fgconsole)
+	fbdoom -iwad $WADS/$wad "$@" > /tmp/doom.log 2>&1
+	# the console redraws itself on a VT switch
+	chvt $((vt % 6 + 1)); chvt $vt ;;
+*)
+	exec openvt -s -w -- "$0" "$wad" "$@" ;;
+esac
