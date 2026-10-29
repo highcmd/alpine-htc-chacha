@@ -330,3 +330,14 @@ fbDOOM (maximevince/fbDOOM @e52885f) + config/fbdoom-chacha.patch:
   $HOME/.fbdoom (was /mnt).
 - Built without root: QEMU_LD_PREFIX=chroot qemu-arm-static chroot/usr/bin/gcc (no make).
 - IWAD: Doom 1.9 shareware from Debian's doom-wad-shareware (md5 f0cefca4…). Freedoom also works.
+
+## chacha-config on dialog; chacha-ssh (2026-10-29)
+
+- chacha-config rewritten with `dialog` (ncurses): same functions, arrows/letters, Esc back.
+  Autosize (0 0 0) cut menus short when there is a prompt text → explicit list heights.
+  Escape in the main menu only redraws (Quit button exits). Without TERM (openvt) curses
+  fails and the loop spun → TERM defaults to linux, `dialog --print-maxsize` checked first.
+  Timeouts (font 20 s, screen 15 s, battery refresh 5 s) via --timeout with DIALOG_TIMEOUT=9.
+- chacha-ssh: ~/.config/chacha-ssh/servers (TSV, 0600, plain-text passwords), sshpass -e,
+  StrictHostKeyChecking=accept-new. Tested: add, connect (127.0.0.1, refused as expected), delete.
+- dialog and sshpass added to ROOTFS_PACKAGES.

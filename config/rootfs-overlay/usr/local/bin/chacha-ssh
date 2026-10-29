@@ -1,0 +1,115 @@
+#!/bin/sh
+# chacha-ssh: saved SSH servers (name, address, port, login, password).
+# Choose one to connect; add and delete entries. ncurses menus (dialog).
+#
+# The list is ~/.config/chacha-ssh/servers, readable by its owner only. The
+# passwords in it are plain text: anyone with root on the phone can read them.
+# An empty password means key login (or ssh asks).
+
+DIR=${XDG_CONFIG_HOME:-$HOME/.config}/chacha-ssh
+LIST=$DIR/servers	# name<TAB>host<TAB>port<TAB>user<TAB>password
+TAB=$(printf '\t')
+
+command -v dialog >/dev/null || { echo "dialog is missing: apk add dialog"; exit 1; }
+# openvt and some ssh setups start without TERM; curses needs one
+[ -n "$TERM" ] && [ "$TERM" != dumb ] || export TERM=linux
+dialog --print-maxsize >/dev/null 2>&1 || { echo "dialog cannot use this terminal ($TERM)"; exit 1; }
+
+DLG() { dialog --stdout "$@"; }
+msg() { DLG --title "$1" --msgbox "$2" 0 0; }
+
+umask 077
+mkdir -p "$DIR"
+[ -f "$LIST" ] || : > "$LIST"
+chmod 600 "$LIST"
+
+field() { sed -n "${1}p" "$LIST" | cut -f$2; }	# field LINE COLUMN
+
+# pick TITLE TEXT -> line number of the chosen server
+pick() {
+	title=$1 text=$2
+	set --
+	i=1
+	while IFS="$TAB" read -r name host port user pass; do
+		set -- "$@" $i "$(printf '%-12.12s %s@%s' "$name" "$user" "$host")"
+		i=$((i + 1))
+	done < "$LIST"
+	[ $# -gt 0 ] || { msg "$title" "No saved servers yet."; return 1; }
+	DLG --title "$title" --no-tags --menu "$text" 0 0 $(($# / 2)) "$@"
+}
+
+connect() {	# connect LINE
+	name=$(field $1 1) host=$(field $1 2) port=$(field $1 3) user=$(field $1 4)
+	pass=$(field $1 5)
+	clear
+	echo "Connecting to $name ($user@$host:$port)..."
+	# accept-new: the first connection trusts the server's key, later ones check it
+	set -- ssh -o StrictHostKeyChecking=accept-new -p "$port" "$user@$host"
+	if [ -n "$pass" ]; then
+		SSHPASS=$pass sshpass -e "$@"
+	else
+		"$@"
+	fi
+	rc=$?
+	# 255 = ssh's own error (no route, refused, host key changed), 5 = wrong password
+	case $rc in
+	0|1|130) ;;
+	5) msg "$name" "Wrong password (sshpass exit 5)." ;;
+	*) printf '\nssh ended with code %s. [Enter] ' "$rc"; read -r _ ;;
+	esac
+}
+
+add() {
+	name="" host="" port=22 user=root pass=""
+	while :; do
+		form=$(DLG --title "add server" --insecure --mixedform \
+			"Password empty = key login." 0 0 5 \
+			"Name:"     1 1 "$name" 1 11 24 40 0 \
+			"Address:"  2 1 "$host" 2 11 24 253 0 \
+			"Port:"     3 1 "$port" 3 11 6 5 0 \
+			"Login:"    4 1 "$user" 4 11 24 64 0 \
+			"Password:" 5 1 "$pass" 5 11 24 128 1) || return
+		# one field per line
+		name=$(printf '%s\n' "$form" | sed -n 1p)
+		host=$(printf '%s\n' "$form" | sed -n 2p)
+		port=$(printf '%s\n' "$form" | sed -n 3p)
+		user=$(printf '%s\n' "$form" | sed -n 4p)
+		pass=$(printf '%s\n' "$form" | sed -n 5p)
+		err=""
+		[ -n "$host" ] || err="The address is empty."
+		[ -n "$user" ] || err="The login is empty."
+		case $port in ''|*[!0-9]*) err="The port must be a number." ;; esac
+		case "$name$host$port$user$pass" in *"$TAB"*) err="Tabs are not allowed." ;; esac
+		[ -n "$err" ] && { msg "add server" "$err"; continue; }
+		[ -n "$name" ] || name=$host
+		printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$host" "$port" "$user" "$pass" >> "$LIST"
+		return
+	done
+}
+
+delete() {
+	k=$(pick "delete" "Delete which server?") || return
+	name=$(field $k 1)
+	DLG --title "delete" --defaultno --yesno "Delete \"$name\"?" 0 0 || return
+	sed -i "${k}d" "$LIST"
+}
+
+trap 'clear' EXIT
+
+while :; do
+	set --
+	i=1
+	while IFS="$TAB" read -r name host port user pass; do
+		set -- "$@" $i "$(printf '%-12.12s %s@%s' "$name" "$user" "$host")"
+		i=$((i + 1))
+	done < "$LIST"
+	set -- "$@" a "+ add a server" d "- delete a server"
+	k=$(DLG --title "SSH servers" --no-tags --cancel-label "Quit" \
+		--menu "Choose a server to connect." 0 0 $(($# / 2)) "$@")
+	case $? in 1) exit 0 ;; 0) ;; *) continue ;; esac
+	case $k in
+	a) add ;;
+	d) delete ;;
+	*) connect $k ;;
+	esac
+done

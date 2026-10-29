@@ -1,7 +1,7 @@
 #!/bin/sh
 # chacha-config: WiFi, console font, backlight and CPU setup for the HTC ChaCha.
-# Menus use letters (digits need FN on the ChaCha keyboard); Enter = back.
-# Lines are kept short so the menus still fit with a 16x32 font (30x10).
+# ncurses menus (dialog): arrows or the first letter choose, Enter = OK,
+# green call (Escape) = back. Sizes are automatic, so every console font fits.
 
 IFACE=wlan0
 WPA="wpa_cli -i $IFACE"
@@ -11,44 +11,28 @@ CONSOLE=/dev/tty1
 BATT=/sys/class/power_supply/battery
 SCR_W=480	# ChaCha panel, pixels
 SCR_H=320
-LETTERS="a b c d e f g h i j k l m n o p q r s t u v w x y z"
+TAB=$(printf '\t')
 
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+command -v dialog >/dev/null || { echo "dialog is missing: apk add dialog"; exit 1; }
+# openvt and some ssh setups start without TERM; curses needs one
+[ -n "$TERM" ] && [ "$TERM" != dumb ] || export TERM=linux
+dialog --print-maxsize >/dev/null 2>&1 || { echo "dialog cannot use this terminal ($TERM)"; exit 1; }
 
-say() { printf '%s\n' "$*"; }
-pause() { printf '\n[Enter] '; read -r _; }
-ask() {	# ask "prompt" -> $REPLY
-	printf '%s' "$1"
-	IFS= read -r REPLY || exit 0
-}
-confirm() {	# confirm "question" -> default no
-	ask "$1 [y/N] "
-	case $REPLY in y|Y) return 0 ;; esac
-	return 1
-}
-header() {
-	clear
-	say "== chacha-config: $1 =="
-	say ""
-}
-# letter_at N -> Nth letter (1-based)
-letter_at() { n_=$1; set -- $LETTERS; eval "printf %s \"\${$n_}\""; }
-# index_of LETTER -> 1-based index, empty if not a letter
-index_of() {
-	i=1
-	for l in $LETTERS; do
-		[ "$l" = "$1" ] && { echo $i; return; }
-		i=$((i + 1))
-	done
-}
+# dialog's exit code when --timeout runs out (default: the same as Escape)
+export DIALOG_TIMEOUT=9
+
+DLG() { dialog --stdout "$@"; }
+msg() { DLG --title "$1" --msgbox "$2" 0 0; }	# msg TITLE TEXT
+info() { DLG --title "$1" --infobox "$2" 0 0; }
+yesno() { DLG --title "$1" --defaultno --yesno "$2" 0 0; }
+mark() { [ "$1" = "$2" ] && echo "*" || echo " "; }	# mark CURRENT VALUE
 
 # ---------------------------------------------------------------- WiFi
 
 wpa_ok() {
 	$WPA ping 2>/dev/null | grep -q PONG && return 0
-	say "wpa_supplicant is not running:"
-	say "  rc-service wpa_supplicant-chacha restart"
-	pause
+	msg "WiFi" "wpa_supplicant is not running:\n\n  rc-service wpa_supplicant-chacha restart"
 	return 1
 }
 
@@ -59,7 +43,7 @@ wifi_ip() { ip -4 addr show dev $IFACE 2>/dev/null | sed -n 's/.*inet \([0-9.]*\
 wifi_summary() {
 	st=$(wifi_state wpa_state)
 	if [ "$st" = COMPLETED ]; then
-		echo "$(wifi_state ssid) ${WIFI_IP:-$(wifi_ip)}"
+		echo "$(wifi_state ssid) $(wifi_ip)"
 	else
 		echo "${st:-none} (not connected)"
 	fi
@@ -87,49 +71,39 @@ bars() {
 }
 
 wifi_scan() {
-	header "scan"
 	wpa_ok || return
-	say "Scanning..."
+	info "WiFi" "Scanning..."
 	n=0
 	for try in 1 2 3; do
 		$WPA scan >/dev/null 2>&1
 		sleep 4
 		# bssid freq signal flags ssid; strongest first, one line per SSID
 		$WPA scan_results 2>/dev/null | tail -n +2 |
-			awk -F'\t' '$5 != ""' | sort -t "$(printf '\t')" -k3,3nr |
-			awk -F'\t' '!seen[$5]++' | head -26 > /tmp/chacha-scan
+			awk -F'\t' '$5 != ""' | sort -t "$TAB" -k3,3nr |
+			awk -F'\t' '!seen[$5]++' | head -40 > /tmp/chacha-scan
 		n=$(wc -l < /tmp/chacha-scan)
 		[ "$n" -gt 0 ] && break
 	done
 
 	saved=$($WPA list_networks 2>/dev/null | tail -n +2 | cut -f2)
 	cur=$(wifi_state ssid)
-	header "networks ($n)"
+	set --
 	i=1
-	while IFS="$(printf '\t')" read -r bssid freq sig flags ssid; do
+	while IFS="$TAB" read -r bssid freq sig flags ssid; do
 		ch=$(( (freq - 2407) / 5 ))
-		mark=" "
-		printf '%s\n' "$saved" | grep -qxF -- "$ssid" && mark="+"
-		[ "$ssid" = "$cur" ] && mark="*"
-		printf '%s)%s%-16.16s %s %-4s %2s\n' "$(letter_at $i)" "$mark" "$ssid" \
-			"$(bars "$sig")" "$(sec_of "$flags")" "$ch"
+		m=" "
+		printf '%s\n' "$saved" | grep -qxF -- "$ssid" && m="+"
+		[ "$ssid" = "$cur" ] && m="*"
+		set -- "$@" $i "$(printf '%s%-16.16s %s %-4s %2s' "$m" "$ssid" "$(bars "$sig")" "$(sec_of "$flags")" "$ch")"
 		i=$((i + 1))
 	done < /tmp/chacha-scan
-	[ "$n" -eq 0 ] && say "Nothing found."
-	say ""
-	say "* connected  + saved"
-	say "1) hidden network (enter SSID)"
-	ask "Choose [Enter=back]: "
-	case $REPLY in
-	"") return ;;
-	1)
-		ask "SSID: "
-		[ -n "$REPLY" ] || return
-		wifi_connect "$REPLY" WPA2 hidden
-		return ;;
-	esac
-	k=$(index_of "$REPLY")
-	[ -n "$k" ] && [ "$k" -le "$n" ] || return
+	set -- "$@" h " hidden network (type the SSID)"
+	k=$(DLG --title "networks ($n)" --no-tags --menu "* connected  + saved" 0 0 $(($# / 2)) "$@") || return
+	if [ "$k" = h ]; then
+		ssid=$(DLG --title "hidden network" --inputbox "SSID:" 0 0) && [ -n "$ssid" ] || return
+		wifi_connect "$ssid" WPA2 hidden
+		return
+	fi
 	line=$(sed -n "${k}p" /tmp/chacha-scan)
 	flags=$(printf '%s' "$line" | cut -f4)
 	ssid=$(printf '%s' "$line" | cut -f5-)
@@ -139,41 +113,34 @@ wifi_scan() {
 # wifi_connect SSID SECURITY scanned|hidden
 wifi_connect() {
 	ssid=$1 sec=$2 how=$3
-	header "connect: $ssid"
 	case $sec in
 	EAP|WPA3|WEP)
-		say "$sec networks are not supported"
-		say "(only WPA/WPA2-PSK and open)."
-		pause
+		msg "$ssid" "$sec networks are not supported\n(only WPA/WPA2-PSK and open)."
 		return ;;
 	esac
 
 	psk=""
 	if [ "$sec" != open ]; then
+		text="Password for $ssid:"
 		while :; do
-			printf 'Password: '
-			stty -echo 2>/dev/null
-			IFS= read -r psk
-			stty echo 2>/dev/null
-			echo
-			[ -n "$psk" ] || return
+			psk=$(DLG --title "$ssid" --insecure --passwordbox "$text" 0 0) && [ -n "$psk" ] || return
 			len=${#psk}
 			[ "$len" -ge 8 ] && [ "$len" -le 63 ] && break
-			say "A WPA password has 8-63 characters (got $len)."
+			text="A WPA password has 8-63 characters (got $len). Again:"
 		done
-		if confirm "Show password?"; then
-			say "  $psk"
-			confirm "Correct?" || return
+		if yesno "$ssid" "Show the password?"; then
+			DLG --title "$ssid" --yes-label "Correct" --no-label "Retype" \
+				--yesno "Password:\n\n  $psk" 0 0 || { wifi_connect "$@"; return; }
 		fi
 	fi
 
 	# drop older entries for this SSID
-	$WPA list_networks | tail -n +2 | while IFS="$(printf '\t')" read -r id s _; do
+	$WPA list_networks | tail -n +2 | while IFS="$TAB" read -r id s _; do
 		[ "$s" = "$ssid" ] && $WPA remove_network "$id" >/dev/null
 	done
 
 	id=$($WPA add_network | tail -1)
-	case $id in ''|*[!0-9]*) say "add_network: $id"; pause; return ;; esac
+	case $id in ''|*[!0-9]*) msg "$ssid" "add_network: $id"; return ;; esac
 	if [ "$how" = hidden ]; then
 		hex=$(printf '%s' "$ssid" | od -An -tx1 | tr -d ' \n')
 		$WPA set_network "$id" ssid "$hex" >/dev/null
@@ -186,82 +153,59 @@ wifi_connect() {
 		$WPA set_network "$id" key_mgmt NONE >/dev/null
 	else
 		$WPA set_network "$id" psk "\"$psk\"" | grep -q OK ||
-			{ say "Could not set the password."; $WPA remove_network "$id" >/dev/null; pause; return; }
+			{ $WPA remove_network "$id" >/dev/null; msg "$ssid" "Could not set the password."; return; }
 	fi
 	$WPA select_network "$id" >/dev/null
 
-	printf 'Connecting'
-	ok=""
 	for t in $(seq 1 30); do
+		[ "$(wifi_state wpa_state)" = COMPLETED ] && { echo 100; break; }
+		echo $((t * 100 / 30))
 		sleep 1
-		printf '.'
-		[ "$(wifi_state wpa_state)" = COMPLETED ] && { ok=1; break; }
-	done
-	echo
+	done | DLG --title "$ssid" --gauge "Connecting..." 0 0 0
 	$WPA enable_network all >/dev/null
 
-	if [ -z "$ok" ]; then
-		say "Not connected ($(wifi_state wpa_state))."
-		[ "$sec" != open ] && say "Wrong password or weak signal."
-		if confirm "Keep this network anyway?"; then
-			$WPA save_config >/dev/null
-		else
-			$WPA remove_network "$id" >/dev/null
-			$WPA save_config >/dev/null
-		fi
-		pause
+	if [ "$(wifi_state wpa_state)" != COMPLETED ]; then
+		why="Not connected ($(wifi_state wpa_state))."
+		[ "$sec" != open ] && why="$why\nWrong password or weak signal."
+		yesno "$ssid" "$why\n\nKeep this network anyway?" || $WPA remove_network "$id" >/dev/null
+		$WPA save_config >/dev/null
 		return
 	fi
 	$WPA save_config >/dev/null
-	say "Connected. Saved to"
-	say "  /etc/wpa_supplicant/wpa_supplicant.conf"
 
 	# udhcpc runs in the background from ifup (-b); ask it to renew now
-	printf 'DHCP'
 	pid=$(cat /var/run/udhcpc.$IFACE.pid 2>/dev/null)
 	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
 		kill -USR1 "$pid"
 	else
 		ifup -f $IFACE >/dev/null 2>&1 &
 	fi
-	WIFI_IP=""
 	for t in $(seq 1 20); do
+		[ -n "$(wifi_ip)" ] && { echo 100; break; }
+		echo $((t * 5))
 		sleep 1
-		printf '.'
-		WIFI_IP=$(wifi_ip)
-		[ -n "$WIFI_IP" ] && break
-	done
-	echo
-	if [ -n "$WIFI_IP" ]; then
-		say "IP address: $WIFI_IP"
-	else
-		say "No DHCP address (yet?)."
-	fi
-	pause
+	done | DLG --title "$ssid" --gauge "Connected. Getting an address (DHCP)..." 0 0 0
+	ip=$(wifi_ip)
+	msg "$ssid" "Connected and saved.\n\nIP address: ${ip:-none yet (DHCP)}"
 }
 
 wifi_saved() {
 	while :; do
-		header "saved networks"
 		wpa_ok || return
 		$WPA list_networks | tail -n +2 > /tmp/chacha-nets
-		n=$(wc -l < /tmp/chacha-nets)
+		set --
 		i=1
-		while IFS="$(printf '\t')" read -r id ssid bssid flags; do
+		while IFS="$TAB" read -r id ssid bssid flags; do
 			st=""
 			case $flags in *CURRENT*) st=" (connected)" ;; *DISABLED*) st=" (disabled)" ;; esac
-			printf '%s) %s%s\n' "$(letter_at $i)" "$ssid" "$st"
+			set -- "$@" $i "$ssid$st"
 			i=$((i + 1))
 		done < /tmp/chacha-nets
-		[ "$n" -eq 0 ] && say "No saved networks."
-		say ""
-		ask "Remove which? [Enter=back]: "
-		[ -n "$REPLY" ] || return
-		k=$(index_of "$REPLY")
-		[ -n "$k" ] && [ "$k" -le "$n" ] || continue
+		[ $# -gt 0 ] || { msg "saved networks" "No saved networks."; return; }
+		k=$(DLG --title "saved networks" --no-tags --menu "Remove which?" 0 0 $(($# / 2)) "$@") || return
 		id=$(sed -n "${k}p" /tmp/chacha-nets | cut -f1)
 		ssid=$(sed -n "${k}p" /tmp/chacha-nets | cut -f2)
-		if confirm "Remove \"$ssid\"?"; then
+		if yesno "saved networks" "Remove \"$ssid\"?"; then
 			$WPA remove_network "$id" >/dev/null
 			$WPA save_config >/dev/null
 		fi
@@ -269,15 +213,17 @@ wifi_saved() {
 }
 
 wifi_status() {
-	header "WiFi status"
 	wpa_ok || return
-	$WPA status | grep -E '^(wpa_state|ssid|bssid|freq|ip_address|key_mgmt)='
+	t=$($WPA status | grep -E '^(wpa_state|ssid|bssid|freq|ip_address|key_mgmt)=')
 	sig=$(iwconfig $IFACE 2>/dev/null | sed -n 's/.*Signal level[=:]\([-0-9]*\).*/\1/p')
-	[ -n "$sig" ] && say "signal=$sig dBm"
-	say "ip=$(wifi_ip)"
+	[ -n "$sig" ] && t="$t
+signal=$sig dBm"
+	t="$t
+ip=$(wifi_ip)"
 	gw=$(ip route | sed -n "s/^default via \([0-9.]*\) dev $IFACE.*/\1/p" | head -1)
-	[ -n "$gw" ] && say "gateway=$gw"
-	pause
+	[ -n "$gw" ] && t="$t
+gateway=$gw"
+	msg "WiFi status" "$t"
 }
 
 # ---------------------------------------------------------------- font
@@ -305,23 +251,11 @@ font_apply() { setfont -C "$CONSOLE" "$FONTDIR/$1" 2>&1; }
 
 font_try() {	# font_try NAME: preview, confirm (auto-revert), save
 	old=$(font_current)
-	err=$(font_apply "$1") || { say "setfont: $err"; pause; return; }
-	header "font"
-	say "$1 ($(font_label "$FONTDIR/$1"))"
-	say ""
-	say "Preview: abcdefghijklmnopqrstuvwxyz"
-	say "         ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	say "         0123456789 []{}<>|\\~^\`"
-	say ""
-	say "Without an answer within 20 s"
-	say "the previous font comes back."
-	printf 'Keep it? [y/N] '
-	if read -r -t 20 REPLY && case $REPLY in y|Y) true ;; *) false ;; esac; then
+	err=$(font_apply "$1") || { msg "font" "setfont: $err"; return; }
+	if DLG --title "font" --defaultno --timeout 20 --yesno \
+		"$1 ($(font_label "$FONTDIR/$1"))\n\nabcdefghijklmnopqrstuvwxyz\nABCDEFGHIJKLMNOPQRSTUVWXYZ\n0123456789 []{}<>|\\\\~^\`\n\nKeep it? Without an answer\nwithin 20 s the old font\ncomes back." 0 0; then
 		sed -i "s|^consolefont=.*|consolefont=\"$1\"|" "$FONTCONF"
-		say "Saved to $FONTCONF"
-		pause
 	else
-		echo
 		font_apply "$old" >/dev/null
 	fi
 }
@@ -331,45 +265,31 @@ font_try() {	# font_try NAME: preview, confirm (auto-revert), save
 font_menu() {
 	while :; do
 		cur=$(font_current)
-		header "console font"
-		say "Now: $cur"
-		say "     ($(font_label "$FONTDIR/$cur"))"
-		say ""
-		say "a) Terminus"
-		say "b) Terminus bold"
-		say "c) other (VGA, DR-DOS...)"
-		say ""
-		ask "Choose [Enter=back]: "
-		case $REPLY in
-		a) font_sizes "ter-2??n.psf.gz" ;;
+		k=$(DLG --title "console font" --menu "Now: $cur\n($(font_label "$FONTDIR/$cur"))" 0 0 3 \
+			t "Terminus" \
+			b "Terminus bold" \
+			o "other (VGA, DR-DOS...)") || return
+		case $k in
+		t) font_sizes "ter-2??n.psf.gz" ;;
 		b) font_sizes "ter-2??b.psf.gz" ;;
-		c) font_sizes "default8x*.psfu.gz drdos8x*.psfu.gz iso01-12x22.psfu.gz LatGrkCyr-12x22.psfu.gz Lat2-Terminus16.psfu.gz" ;;
-		"") return ;;
+		o) font_sizes "default8x*.psfu.gz drdos8x*.psfu.gz iso01-12x22.psfu.gz LatGrkCyr-12x22.psfu.gz Lat2-Terminus16.psfu.gz" ;;
 		esac
 	done
 }
 
 font_sizes() {	# font_sizes "GLOB..."
-	header "size"
 	: > /tmp/chacha-fonts
 	for f in $(cd "$FONTDIR" && ls $1 2>/dev/null); do
 		set -- $(font_dims "$FONTDIR/$f")
 		[ -n "$1" ] && echo "$(( $1 * $2 )) $f" >> /tmp/chacha-fonts
 	done
-	sort -n /tmp/chacha-fonts | cut -d' ' -f2 > /tmp/chacha-fonts.s
-	n=$(wc -l < /tmp/chacha-fonts.s)
-	say "   glyph  screen  file"
-	i=1
-	while read -r f; do
-		set -- $(font_label "$FONTDIR/$f")
-		printf '%s) %-6s %-7s %s\n' "$(letter_at $i)" "$1" "$2" "${f%%.psf*}"
-		i=$((i + 1))
-	done < /tmp/chacha-fonts.s
-	say ""
-	ask "Choose [Enter=back]: "
-	k=$(index_of "$REPLY")
-	[ -n "$k" ] && [ "$k" -le "$n" ] || return
-	font_try "$(sed -n "${k}p" /tmp/chacha-fonts.s)"
+	set --
+	for f in $(sort -n /tmp/chacha-fonts | cut -d' ' -f2); do
+		set -- "$@" "$f" "$(printf '%-14s %s' "$(font_label "$FONTDIR/$f")" "${f%%.psf*}")"
+	done
+	f=$(DLG --title "size" --no-tags --default-item "$(font_current)" \
+		--menu "glyph size, screen size, file" 0 0 $(($# / 2)) "$@") || return
+	font_try "$f"
 }
 
 # ---------------------------------------------------------------- backlight
@@ -381,7 +301,11 @@ IDLECONF=/etc/conf.d/chacha-idle
 
 # bl_get VAR [FILE], bl_set VAR VALUE [FILE]
 bl_get() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}/\1/p" "${2:-$BLCONF}"; }
-bl_set() { sed -i "s/^$1=.*/$1=\"$2\"/" "${3:-$BLCONF}"; }
+bl_set() {
+	# configs from older versions may lack the line
+	grep -q "^$1=" "${3:-$BLCONF}" || echo "$1=\"\"" >> "${3:-$BLCONF}"
+	sed -i "s/^$1=.*/$1=\"$2\"/" "${3:-$BLCONF}"
+}
 
 idle_label() {
 	case $1 in
@@ -401,28 +325,17 @@ screen_level() { echo $(( ($(cat $LEDS/lcd-backlight/brightness) * 100 + 127) / 
 
 # Preview the level, keep it only if confirmed (a too dark screen reverts)
 screen_menu() {
-	header "screen brightness"
-	say "Now: $(screen_level)"
-	say ""
-	say "a) 10%   b) 25%   c) 50%"
-	say "d) 75%   e) 100%"
-	say ""
-	ask "Choose [Enter=back]: "
-	case $REPLY in
-	a) v=26 ;; b) v=64 ;; c) v=128 ;; d) v=192 ;; e) v=255 ;;
-	*) return ;;
-	esac
-	old=$(cat $LEDS/lcd-backlight/brightness)
+	cur=$(cat $LEDS/lcd-backlight/brightness)
+	v=$(DLG --title "screen brightness" --default-item "$cur" --no-tags \
+		--menu "Now: $(screen_level)" 0 0 5 \
+		26 "$(mark $cur 26) 10%" 64 "$(mark $cur 64) 25%" 128 "$(mark $cur 128) 50%" \
+		192 "$(mark $cur 192) 75%" 255 "$(mark $cur 255) 100%") || return
 	echo $v > $LEDS/lcd-backlight/brightness
-	printf 'Keep it? [y/N, 15 s] '
-	if read -r -t 15 REPLY && case $REPLY in y|Y) true ;; *) false ;; esac; then
-		grep -q '^SCREEN=' "$BLCONF" || echo 'SCREEN=""' >> "$BLCONF"
+	if DLG --title "screen brightness" --defaultno --timeout 15 --yesno \
+		"Keep it?\n\nWithout an answer within 15 s\nthe old level comes back." 0 0; then
 		bl_set SCREEN $v
 	else
-		echo $old > $LEDS/lcd-backlight/brightness
-		echo
-		say "Restored."
-		pause
+		echo $cur > $LEDS/lcd-backlight/brightness
 	fi
 }
 
@@ -432,57 +345,37 @@ backlight_menu() {
 		kbd=$(bl_get KEYBOARD)
 		btn=$(bl_get BUTTONS)
 		idle=$(bl_get IDLE_TIMEOUT "$IDLECONF")
-		header "backlight"
-		say "Screen:     $(screen_level)"
-		say "Keyboard:   ${kbd:-on}"
-		say "Touch keys: $(bl_buttons_label "${btn:-0}")"
-		say "Idle off:   $(idle_label "${idle:-300}")"
-		say ""
-		say "e) screen brightness"
-		say "k) keyboard on/off"
-		say "a) touch keys: off"
-		say "b) touch keys: low"
-		say "c) touch keys: medium"
-		say "d) touch keys: full"
-		say "t) switch off when idle"
-		say ""
-		say "Saved at once, kept after"
-		say "a reboot."
-		say ""
-		ask "Choose [Enter=back]: "
-		case $REPLY in
+		k=$(DLG --title "backlight and idle" --menu "Saved at once, kept after a reboot." 0 0 4 \
+			e "screen brightness    $(screen_level)" \
+			k "keyboard light       ${kbd:-on}" \
+			b "touch-key light      $(bl_buttons_label "${btn:-0}")" \
+			t "switch off when idle $(idle_label "${idle:-300}")") || return
+		case $k in
+		e) screen_menu ;;
 		k)
 			if [ "${kbd:-on}" = on ]; then kbd=off; v=0; else kbd=on; v=255; fi
 			echo $v > $LEDS/keyboard-backlight/brightness
 			bl_set KEYBOARD $kbd ;;
-		a|b|c|d)
-			case $REPLY in a) v=0 ;; b) v=32 ;; c) v=96 ;; d) v=255 ;; esac
+		b)
+			v=$(DLG --title "touch-key light" --no-tags --default-item "${btn:-0}" --menu "" 0 0 4 \
+				0 "$(mark "${btn:-0}" 0) off" 32 "$(mark "$btn" 32) low" \
+				96 "$(mark "$btn" 96) medium" 255 "$(mark "$btn" 255) full") || continue
 			echo $v > $LEDS/button-backlight/brightness
 			bl_set BUTTONS $v ;;
-		e) screen_menu ;;
 		t) idle_menu ;;
-		"") return ;;
 		esac
 	done
 }
 
 # chacha-idle switches all backlights off; any key or touch wakes the screen
 idle_menu() {
-	header "idle"
-	say "All backlights go off after"
-	say "this long without a key/touch."
-	say "The waking key is not typed."
-	say "Power key: press = screen off/on,"
-	say "hold 3 s = power off."
-	say ""
-	say "a) 1 min   b) 2 min   c) 5 min"
-	say "d) 10 min  e) 30 min  f) never"
-	say ""
-	ask "Choose [Enter=back]: "
-	case $REPLY in
-	a) v=60 ;; b) v=120 ;; c) v=300 ;; d) v=600 ;; e) v=1800 ;; f) v=0 ;;
-	*) return ;;
-	esac
+	cur=$(bl_get IDLE_TIMEOUT "$IDLECONF")
+	cur=${cur:-300}
+	set --
+	for v in 60 120 300 600 1800 0; do set -- "$@" $v "$(mark $cur $v) $(idle_label $v)"; done
+	v=$(DLG --title "switch off when idle" --no-tags --default-item $cur --menu \
+		"All backlights go off after this long without a key or touch. The waking key is not typed.\n\nPower key: press = screen off/on, hold 3 s = power off." \
+		0 0 6 "$@") || return
 	bl_set IDLE_TIMEOUT $v "$IDLECONF"
 	rc-service chacha-idle restart >/dev/null 2>&1
 }
@@ -501,33 +394,21 @@ repeat_menu() {
 	while :; do
 		d=$(bl_get KEY_REPEAT_DELAY "$IDLECONF")
 		p=$(bl_get KEY_REPEAT_PERIOD "$IDLECONF")
-		header "key repeat"
-		say "Held key: $(repeat_label "${d:-400}" "${p:-100}")"
-		say "(not Shift, FN, SYM, Alt, power)"
-		say ""
-		say "Start after:"
-		say "a) 250 ms  b) 400 ms  c) 600 ms"
-		say "d) off"
-		say "Speed:"
-		say "e) 5/s   f) 10/s"
-		say "g) 15/s  h) 20/s"
-		say ""
-		ask "Choose [Enter=back]: "
-		case $REPLY in
-		a) var=KEY_REPEAT_DELAY v=250 ;;
-		b) var=KEY_REPEAT_DELAY v=400 ;;
-		c) var=KEY_REPEAT_DELAY v=600 ;;
-		d) var=KEY_REPEAT_DELAY v=0 ;;
-		e) var=KEY_REPEAT_PERIOD v=200 ;;
-		f) var=KEY_REPEAT_PERIOD v=100 ;;
-		g) var=KEY_REPEAT_PERIOD v=66 ;;
-		h) var=KEY_REPEAT_PERIOD v=50 ;;
-		"") return ;;
-		*) continue ;;
+		d=${d:-400} p=${p:-100}
+		k=$(DLG --title "key repeat" --no-tags --default-item "D$d" --menu \
+			"Held key: $(repeat_label $d $p)\n(not Shift, FN, SYM, Alt, power)" 0 0 8 \
+			D250 "$(mark $d 250) start after 250 ms" \
+			D400 "$(mark $d 400) start after 400 ms" \
+			D600 "$(mark $d 600) start after 600 ms" \
+			D0 "$(mark $d 0) repeat off" \
+			P200 "$(mark $p 200) speed 5/s" \
+			P100 "$(mark $p 100) speed 10/s" \
+			P66 "$(mark $p 66) speed 15/s" \
+			P50 "$(mark $p 50) speed 20/s") || return
+		case $k in
+		D*) bl_set KEY_REPEAT_DELAY ${k#D} "$IDLECONF" ;;
+		P*) bl_set KEY_REPEAT_PERIOD ${k#P} "$IDLECONF" ;;
 		esac
-		# configs from before key repeat lack the lines
-		grep -q "^$var=" "$IDLECONF" || echo "$var=\"\"" >> "$IDLECONF"
-		bl_set $var $v "$IDLECONF"
 		rc-service chacha-idle restart >/dev/null 2>&1
 	done
 }
@@ -539,20 +420,18 @@ VIBRATOR=/sys/class/timed_output/vibrator/enable
 vibrate() { echo "$1" > $VIBRATOR; }	# vibrate MS
 
 vibrate_menu() {
+	k=s
 	while :; do
-		header "vibration test"
-		say "a) short (100 ms)"
-		say "b) medium (500 ms)"
-		say "c) long (1.5 s)"
-		say "d) pattern (3 pulses)"
-		say ""
-		ask "Choose [Enter=back]: "
-		case $REPLY in
-		a) vibrate 100 ;;
-		b) vibrate 500 ;;
-		c) vibrate 1500 ;;
-		d) for _ in 1 2 3; do vibrate 150; sleep 0.4; done ;;
-		"") return ;;
+		k=$(DLG --title "vibration test" --default-item $k --menu "" 0 0 4 \
+			s "short (100 ms)" \
+			m "medium (500 ms)" \
+			l "long (1.5 s)" \
+			p "pattern (3 pulses)") || return
+		case $k in
+		s) vibrate 100 ;;
+		m) vibrate 500 ;;
+		l) vibrate 1500 ;;
+		p) for _ in 1 2 3; do vibrate 150; sleep 0.4; done ;;
 		esac
 	done
 }
@@ -581,19 +460,13 @@ batt_bar() {	# rough Li-ion scale: 3.40 V empty .. 4.20 V full
 
 battery_screen() {
 	while :; do
-		header "battery"
 		mv=$(batt_mv)
 		t=$(cat $BATT/batt_temp 2>/dev/null)
-		say "voltage: $(batt_volts)"
-		say "         $(batt_bar ${mv:-0}) 3.4-4.2"
-		say "status:  $(cat $BATT/status 2>/dev/null)"
-		say "charger: $(batt_source)"
-		say "current: $(cat $BATT/batt_current 2>/dev/null) mA"
-		[ -n "$t" ] && say "temp:    $((t / 10)).$((t % 10)) C"
-		say "kernel%: $(cat $BATT/capacity 2>/dev/null) (factory)"
-		say ""
-		printf '[Enter=back, refresh 5 s] '
-		read -r -t 5 _ && return
+		[ -n "$t" ] && t="$((t / 10)).$((t % 10)) C"
+		# refresh every 5 s (--timeout) until Enter or Escape
+		DLG --title "battery" --ok-label "Back" --timeout 5 --msgbox \
+			"voltage: $(batt_volts)\n         $(batt_bar ${mv:-0}) 3.4-4.2\nstatus:  $(cat $BATT/status 2>/dev/null)\ncharger: $(batt_source)\ncurrent: $(cat $BATT/batt_current 2>/dev/null) mA\ntemp:    $t\nkernel%: $(cat $BATT/capacity 2>/dev/null) (factory)" 0 0
+		[ $? = $DIALOG_TIMEOUT ] || return
 	done
 }
 
@@ -618,60 +491,44 @@ cpu_summary() {
 
 cpu_menu() {
 	while :; do
-		header "CPU speed"
-		say "now:   $(mhz $(cat $CPUFREQ/scaling_cur_freq))"
-		say "mode:  $(gov_label $(cat $CPUFREQ/scaling_governor))"
-		say "range: $(mhz $(cat $CPUFREQ/scaling_min_freq)) - $(mhz $(cat $CPUFREQ/scaling_max_freq))"
-		say ""
-		say "Mode:"
-		say "a) power save (lowest)"
-		say "b) auto (by load)"
-		say "c) maximum (always)"
-		say "Limit:"
-		say "d) 480 MHz  e) 800 MHz"
-		say ""
-		ask "Choose [Enter=back]: "
-		case $REPLY in
-		a) var=GOVERNOR v=powersave ;;
-		b) var=GOVERNOR v=SmartassH3 ;;
-		c) var=GOVERNOR v=performance ;;
-		d) var=MAX_FREQ v=480000 ;;
-		e) var=MAX_FREQ v=800000 ;;
-		"") return ;;
-		*) continue ;;
-		esac
-		bl_set $var $v "$CPUCONF"
-		case $var in
-		GOVERNOR) echo $v > $CPUFREQ/scaling_governor ;;
-		MAX_FREQ) echo $v > $CPUFREQ/scaling_max_freq ;;
+		g=$(cat $CPUFREQ/scaling_governor)
+		m=$(cat $CPUFREQ/scaling_max_freq)
+		k=$(DLG --title "CPU speed" --no-tags --default-item "G$g" --menu \
+			"now:   $(mhz $(cat $CPUFREQ/scaling_cur_freq))\nrange: $(mhz $(cat $CPUFREQ/scaling_min_freq)) - $(mhz $m)" 0 0 5 \
+			Gpowersave "$(mark $g powersave) power save (lowest)" \
+			GSmartassH3 "$(mark $g SmartassH3) auto (by load)" \
+			Gperformance "$(mark $g performance) maximum (always)" \
+			M480000 "$(mark $m 480000) limit 480 MHz" \
+			M800000 "$(mark $m 800000) limit 800 MHz") || return
+		case $k in
+		G*) bl_set GOVERNOR ${k#G} "$CPUCONF"; echo ${k#G} > $CPUFREQ/scaling_governor ;;
+		M*) bl_set MAX_FREQ ${k#M} "$CPUCONF"; echo ${k#M} > $CPUFREQ/scaling_max_freq ;;
 		esac
 	done
 }
 
 # ---------------------------------------------------------------- main
 
-trap 'stty echo 2>/dev/null; rm -f /tmp/chacha-scan /tmp/chacha-nets /tmp/chacha-fonts /tmp/chacha-fonts.s' EXIT
+trap 'clear; rm -f /tmp/chacha-scan /tmp/chacha-nets /tmp/chacha-fonts' EXIT
 trap 'exit 1' INT TERM
 
+k=w
 while :; do
-	header "menu"
-	say "WiFi: $(wifi_summary)"
-	say "Font: $(font_current | sed "s/\.psf.*//")"
-	say "Batt: $(batt_summary)"
-	say "CPU:  $(cpu_summary)"
-	say ""
-	say "w) WiFi: scan and connect"
-	say "z) WiFi: saved networks"
-	say "s) WiFi: status"
-	say "f) console font"
-	say "p) backlight and idle"
-	say "r) key repeat"
-	say "b) battery"
-	say "c) CPU speed"
-	say "v) vibration test"
-	say ""
-	ask "Choose [Enter=quit]: "
-	case $REPLY in
+	k=$(DLG --title "chacha-config" --default-item $k --cancel-label "Quit" --menu \
+		"WiFi: $(wifi_summary)\nFont: $(font_current | sed "s/\.psf.*//")  CPU: $(mhz $(cat $CPUFREQ/scaling_cur_freq))\nBatt: $(batt_summary)" 0 0 9 \
+		w "WiFi: scan and connect" \
+		z "WiFi: saved networks" \
+		s "WiFi: status" \
+		f "console font" \
+		p "backlight and idle" \
+		r "key repeat" \
+		b "battery" \
+		c "CPU speed" \
+		v "vibration test")
+	# Quit button = 1; Escape (255) only redraws, so leaving a submenu
+	# with one Escape too many does not end the program
+	case $? in 1) exit 0 ;; 0) ;; *) k=w; continue ;; esac
+	case $k in
 	w) wifi_scan ;;
 	z) wifi_saved ;;
 	s) wifi_status ;;
@@ -681,6 +538,5 @@ while :; do
 	b) battery_screen ;;
 	c) cpu_menu ;;
 	v) vibrate_menu ;;
-	"") clear; exit 0 ;;
 	esac
 done

@@ -151,16 +151,17 @@ The touch keys under the screen are set in `/etc/conf.d/chacha-touchkeys` (Linux
 
 ### chacha-config
 
-`chacha-config` is a menu for the phone's settings, on the console or over SSH. Items are
-chosen with letters (digits need FN); Enter goes back.
+`chacha-config` is a menu for the phone's settings, on the console or over SSH. It uses
+ncurses menus (`dialog`): the arrows or an item's letter move, Enter chooses, the green call
+key (Escape) goes back, Tab moves between the buttons.
 
 ![chacha-config](chacha-config.png)
 
-- `w` scan for WiFi networks, choose one, enter the password, connect; `1` is a hidden
-  network. `z` saved networks (remove). `s` connection status.
+- `w` scan for WiFi networks, choose one, enter the password, connect; the last item is a
+  hidden network. `z` saved networks (remove). `s` connection status.
 - `f` console font: Terminus regular or bold (ISO 8859-2) from 6×12 to 16×32, plus a few
   others, each shown with the columns × rows it gives. The font is applied at once and
-  reverts after 20 s unless confirmed with `y`.
+  reverts after 20 s unless confirmed with Yes.
 - `p` screen brightness (reverts after 15 s unless confirmed), keyboard backlight, touch-key
   backlight, and the idle time after which all backlights go off. The key or touch that
   wakes the screen is not typed.
@@ -174,8 +175,19 @@ chosen with letters (digits need FN); Enter goes back.
 - `v` vibration test. The motor is `/sys/class/timed_output/vibrator/enable`
   (`echo 500 >` vibrates for 500 ms).
 
-Settings are kept in `/etc/conf.d/` (`chacha-backlight`, `chacha-idle`, `consolefont`) and
-in `/etc/wpa_supplicant/wpa_supplicant.conf`.
+Settings are kept in `/etc/conf.d/` (`chacha-backlight`, `chacha-idle`, `chacha-cpu`,
+`consolefont`) and in `/etc/wpa_supplicant/wpa_supplicant.conf`.
+
+### chacha-ssh
+
+`chacha-ssh` keeps a list of SSH servers (name, address, port, login, password) and connects
+to the one chosen from the menu; the menu also adds and deletes entries. The first connection
+to a server accepts its host key, later ones check it. Passwords are given to ssh through
+`sshpass`; an empty password means key login.
+
+The list is `~/.config/chacha-ssh/servers`, readable by its owner only, but the passwords in
+it are plain text. Where you can, install a key instead (`ssh-keygen`, then `ssh-copy-id`)
+and leave the password empty.
 
 ### WiFi by hand
 
