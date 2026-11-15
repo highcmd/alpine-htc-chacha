@@ -1,3 +1,43 @@
+diff --git a/arch/arm/mach-msm/board-chacha-keypad.c b/arch/arm/mach-msm/board-chacha-keypad.c
+index d1ae7038..5ba5c492 100644
+--- a/arch/arm/mach-msm/board-chacha-keypad.c
++++ b/arch/arm/mach-msm/board-chacha-keypad.c
+@@ -251,6 +251,7 @@ int __init chacha_init_keypad(void)
+ 	char *get_carrier;
+ 	char *get_keycaps;
+ 	uint8_t cid_len;
++	int qwerty;
+ 
+ 	KEY_LOGD("%s\n",	__func__);
+ 	board_get_cid_tag(&get_cid);
+@@ -259,13 +260,17 @@ int __init chacha_init_keypad(void)
+ 	KEY_LOGI("%s: get CID: %s\n\tCarrier: %s, Keycaps: %s\n",
+ 		__func__, get_cid, get_carrier, get_keycaps);
+ 	cid_len = strlen(get_cid);
++	/* The CID names the carrier, not the keyboard: a Vodafone FR phone
++	 * (VODAP204) can have QWERTY keys, and HBOOT says so in keycaps.
++	 * Only the AZERTY/QWERTZ letter swaps depend on it. */
++	qwerty = get_keycaps && !strcmp(get_keycaps, "qwerty");
+ 
+ 	if (cid_len) {
+ 		if (strstr(SKU_BOPOMO, get_cid) != NULL) {
+ 
+ 			chacha_keypad_data.name = "chacha-keypad-bopomo";
+ 
+-		} else if (strstr(SKU_FRA, get_cid) != NULL) {
++		} else if (!qwerty && strstr(SKU_FRA, get_cid) != NULL) {
+ 
+ 			chacha_keymap[KEYMAP_INDEX(0, 3)] = KEY_W;
+ 			chacha_keymap[KEYMAP_INDEX(3, 0)] = KEY_Z;
+@@ -287,7 +292,7 @@ int __init chacha_init_keypad(void)
+ 			chacha_keymap[KEYMAP_INDEX(4, 3)] = KEY_F15;
+ 			chacha_keypad_data.name = "chacha-keypad-ell";
+ 
+-		} else if (strstr(SKU_GER, get_cid) != NULL) {
++		} else if (!qwerty && strstr(SKU_GER, get_cid) != NULL) {
+ 
+ 			chacha_keymap[KEYMAP_INDEX(0, 3)] = KEY_Y;
+ 			chacha_keymap[KEYMAP_INDEX(5, 4)] = KEY_Z;
 diff --git a/arch/arm/mm/Kconfig b/arch/arm/mm/Kconfig
 index 460839e9..c6823021 100755
 --- a/arch/arm/mm/Kconfig

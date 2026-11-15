@@ -1,0 +1,6 @@
+XTerm*font: 6x13
+XTerm*geometry: 80x24
+XTerm*scrollBar: false
+XTerm*background: black
+XTerm*foreground: gray90
+XTerm*metaSendsEscape: true

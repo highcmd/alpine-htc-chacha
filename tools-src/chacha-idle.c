@@ -12,6 +12,10 @@
  * events back into the keypad's event device, which reach the console like
  * kernel repeats.
  *
+ * The keypad driver also sends no EV_SYN. The console does not care, but X's
+ * evdev driver holds keys back until one arrives, so one is written after each
+ * key here.
+ *
  * usage: chacha-idle [-t SECONDS] [-r DELAY_MS] [-p PERIOD_MS]
  *        -t: idle timeout (default 300; 0 = never)
  *        -r/-p: key repeat delay and period (default 400/100; -r 0 = off)
@@ -176,6 +180,17 @@ static void send_repeat(long long t)
 		rep_next = t + rep_period;
 }
 
+static void send_sync(void)
+{
+	struct input_event ev;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.type = EV_SYN;
+	ev.code = SYN_REPORT;
+	if (write(pfd[keypad].fd, &ev, sizeof(ev)) < 0)
+		perror("sync");
+}
+
 static void go_dark(void)
 {
 	unsigned l;
@@ -207,8 +222,12 @@ static int read_events(int *power_press, int *power_short)
 	int i, n, k, other = 0;
 
 	for (i = 0; i < npfd; i++)
-		while ((n = read(pfd[i].fd, ev, sizeof(ev))) > 0)
+		while ((n = read(pfd[i].fd, ev, sizeof(ev))) > 0) {
+			int sync = 0;
+
 			for (k = 0; k < n / (int)sizeof(ev[0]); k++) {
+				if (i == keypad && ev[k].type == EV_KEY && ev[k].value != 2)
+					sync = 1;
 				if (ev[k].type == EV_KEY && ev[k].code == KEY_POWER) {
 					if (ev[k].value == 1 && !power_down) {
 						power_down = now_ms();
@@ -226,6 +245,9 @@ static int read_events(int *power_press, int *power_short)
 					other = 1;
 				}
 			}
+			if (sync)
+				send_sync();
+		}
 	return other;
 }
 

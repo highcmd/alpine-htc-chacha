@@ -3,7 +3,8 @@
 Turns an HTC ChaCha (the 2011 "Facebook phone" with a QWERTY keyboard) into a
 small Linux terminal: plain Alpine Linux 3.24 (armhf) on the SD card, booted by
 a patched HTC kernel from the phone's boot partition. Framebuffer console with
-80×26 characters, the hardware keyboard, WiFi, SSH, tmux, vim. No GUI.
+80×26 characters, the hardware keyboard, WiFi, SSH, tmux, vim. Optionally X on the
+framebuffer with i3 or XFCE (see [Desktop: i3 and XFCE](#desktop-i3-and-xfce)).
 
 postmarketOS dropped armhf in June 2026, so this is plain Alpine with its own
 kernel build and initramfs.
@@ -22,23 +23,27 @@ kernel build and initramfs.
 | WiFi | BCM4329, 2.4 GHz, WPA/WPA2-PSK and open networks, scan/connect menu |
 | USB | RNDIS network: phone `172.16.42.1`, computer `172.16.42.2`, SSH by key, NAT for internet |
 | Power | battery voltage, screen/keyboard backlight off when idle, power key: screen off / hold 3 s to power off |
+| X (optional) | Xorg fbdev with i3 (keyboard only) or XFCE (touchscreen as the mouse), no GL |
 | Other | CPU speed (245-800 MHz, governor), vibration motor; bonus: Doom and Cataclysm: DDA 0.D (see the end) |
-| Not working | touchscreen input (except the four keys), audio, telephony, GPS, camera, 5 GHz, RTC (clock comes from NTP) |
+| Not working | touchscreen on the console (it works under X and as the four keys), audio, telephony, GPS, camera, 5 GHz, RTC (clock comes from NTP) |
 
 ## Before you start
 
 - **Unlocked bootloader** (HTCdev unlock): the HBOOT screen must show `*** UNLOCKED ***`.
-  S-ON is fine. Tested on `CHACHA PVT SHIP S-ON RL`, HBOOT 1.10.0000.
-- **Rooted Android** (e.g. CyanogenMod) with busybox and USB debugging, for the backup.
-  The WiFi firmware is copied from your phone because it may not be redistributed.
+  S-ON is fine. Tested on two phones: `CHACHA PVT SHIP S-ON RL` with HBOOT 1.10.0000, and
+  a factory-reset stock phone with HBOOT 1.13, unlocked through htcdev.com
+  (`fastboot oem get_identifier_token`, then `fastboot flash unlocktoken Unlock_code.bin`).
+- **Android with USB debugging**, for the backup. The WiFi firmware is copied from your
+  phone because it may not be redistributed. Root (e.g. CyanogenMod, with busybox) is
+  optional: without it the backup reads the partitions from Alpine booted into RAM.
 - **A microSD card** of 1 GB or more. It is erased.
 - **A Linux computer**; tested on Debian 13 (x86_64).
 - Flashing replaces Android's kernel on the boot partition, so Android stops starting
   until you put the backup back (`restore`). Android's system and data partitions are not
   touched.
-- This was developed and tested on one phone. The guided script below runs the same
-  commands that were used during development, but it has not been run from start to end on
-  another phone. Read what each step does before you confirm it.
+- The guided script below runs the same commands that were used during development, and the
+  second phone was installed with its help (backup without root, then the remaining steps). Read
+  what each step does before you confirm it.
 
 Host packages (Debian/Ubuntu):
 
@@ -63,7 +68,7 @@ to run without a verified backup.
 git clone https://github.com/highcmd/alpine-htc-chacha.git
 cd alpine-htc-chacha
 
-scripts/chacha-install.sh check      # host tools; phone on Android with adb and root
+scripts/chacha-install.sh check      # host tools; phone on Android with adb (root optional)
 scripts/chacha-install.sh backup     # WiFi firmware + boot/recovery partitions, verified
 scripts/chacha-install.sh build      # kernel, boot image, rootfs (asks for sudo)
 scripts/chacha-install.sh boot       # boot Alpine from RAM, nothing is written
@@ -74,6 +79,20 @@ scripts/chacha-install.sh flash      # make it permanent: boot image onto the bo
 ```
 
 To go back to Android: `scripts/chacha-install.sh restore`.
+
+**Without root** the order changes: `check`, then `build` needs the WiFi firmware first, so
+run `backup` twice. The first run copies the firmware with plain `adb pull` and stops
+because there is no boot image yet; after `build`, the second run boots Alpine into RAM
+(`fastboot boot`, nothing is written) and reads the partitions over the USB network. The
+phone then already runs Alpine, so continue with `sd-format`.
+
+**A second phone:** `BACKUP=backup-phone2 scripts/chacha-install.sh backup` keeps its backup
+in its own directory; `restore` must be given the same `BACKUP=`. Each phone's boot and
+recovery partitions belong to that phone only. Both phones use the same address
+(172.16.42.1), so give each one its own `known_hosts` file in `~/.ssh/config`.
+
+The script finds the phone in fastboot mode by any line from `fastboot devices`: HBOOT 1.10
+prints `SERIAL<tab>fastboot`, HBOOT 1.13 leaves the word `fastboot` out.
 
 ### The USB network on the computer
 
@@ -102,7 +121,9 @@ it is connected.
    through their read-only device nodes. The old adbd has no `exec-out` and turns LF into
    CRLF, so the data goes through `busybox base64`. Each file is checked against a
    SHA-256 computed on the phone; the sums go to `backup/SHA256SUMS`. Both directories
-   are in `.gitignore`.
+   are in `.gitignore`. Without root, the firmware comes through `adb pull` (it is
+   world-readable, two copies compared) and the partitions through the initramfs rescue shell
+   of Alpine booted into RAM (`cat /dev/mtd2ro | base64` over `nc`, checked the same way).
 2. **build** runs `scripts/fetch.sh` (AOSP arm-eabi-4.7 toolchain, kernel source,
    Alpine busybox-static, apk.static), `scripts/build-kernel.sh` (→ `out/zImage`,
    `out/bcm4329.ko`), `scripts/build-bootimg.sh` (→ `out/boot-alpine.img`) and
@@ -115,7 +136,7 @@ it is connected.
    network into `dd` on the phone, then compare SHA-256 of the card with the image. (Writing
    through Android's USB mass storage froze the phone, hence the network.)
 5. **flash** runs `fastboot flash boot out/boot-alpine.img`. Check the written image with
-   `ssh root@172.16.42.1 "head -c $(stat -c %s out/boot-alpine.img) /dev/mtd2ro | sha256sum"`
+   `ssh root@172.16.42.1 "cat /dev/mtd2ro | head -c $(stat -c %s out/boot-alpine.img) | sha256sum"`
    against `out/boot-alpine.img.sha256`.
 
 ## Using it
@@ -145,6 +166,10 @@ The console logs in as root automatically on the phone. Over USB: `ssh root@172.
 The keymap is generated by `config/gen-keymap.py`
 (`python3 config/gen-keymap.py > /etc/keymaps/chacha.map; loadkeys /etc/keymaps/chacha.map`).
 Ctrl+S / Ctrl+Q flow control is off on the console, so SYM+S does not freeze it.
+
+Phones with a French or German CID (e.g. Vodafone FR, `VODAP204`) can still have QWERTY keys.
+The kernel used to swap the letters by CID alone; now it follows the `keycaps` value HBOOT
+passes, so the AZERTY/QWERTZ swaps happen only on phones whose keycaps are not `qwerty`.
 
 The touch keys under the screen are set in `/etc/conf.d/chacha-touchkeys` (Linux key codes,
 `+` joins a combination: 183 = SYM/Ctrl, 231 = Esc, 15 = Tab).
@@ -200,6 +225,76 @@ wpa_cli -i wlan0 status
 2.4 GHz only. The regulatory country is set in `/etc/conf.d/wifi-country` (default `PL`,
 channels 1–13): set your own country code there.
 
+### Desktop: i3 and XFCE
+
+X runs on the framebuffer through Xorg's fbdev driver. There is no GL (the GPU needs
+Android's libraries) and the screen is refreshed by a helper 10 times a second, so it is
+fine for terminals and simple programs, not for video. `chacha-x` sets everything up and
+works from the console or over SSH; closing the program (or leaving i3/XFCE) ends X and
+brings the console back.
+
+**i3** (keyboard only):
+
+```sh
+apk add xorg-server xf86-video-fbdev xf86-input-evdev xinit \
+    xterm font-misc-misc font-alias i3wm i3status dmenu
+chacha-x            # i3; chacha-x xterm runs only an xterm, for a first test
+```
+
+The i3 Mod key is the **Facebook key**. Workspaces are on letters, because digits need FN:
+
+| Keys | Action |
+|---|---|
+| Mod + Enter | xterm |
+| Mod + d | dmenu (program launcher) |
+| Mod + arrows / Mod + Shift + arrows | focus / move a window |
+| Mod + h / v | split horizontally / vertically |
+| Mod + f / s / t / e | fullscreen / stacking / tabbed / split layout |
+| Mod + q w r | workspace 1 2 3 (with Shift: move the window there) |
+| Mod + Shift + c | close the window |
+| Mod + Shift + e | leave i3 (and X) |
+
+The X keymap (`/etc/X11/chacha/keymap.xkb`) is the console keymap translated by
+`python3 config/gen-keymap.py --xkb`: the same FN symbols, SYM = Ctrl, red call = Alt,
+green call = Escape, Facebook = Super. The touch keys under the screen keep their console
+meaning. The i3 configuration is `/etc/X11/chacha/i3.config`.
+
+**XFCE** (touchscreen as the mouse):
+
+```sh
+apk add xorg-server xf86-video-fbdev xf86-input-evdev xinit font-misc-misc font-alias \
+    xfce4 xfce4-terminal dbus dbus-x11 adwaita-icon-theme
+chacha-x xfce
+```
+
+Alpine's GTK stack expects a much newer kernel than the ChaCha's, so XFCE needs three
+helpers from `tools-src/`, built on the phone (`apk add build-base gdk-pixbuf-dev
+librsvg-dev` first):
+
+- `build-gdk-pixbuf.sh`: gdk-pixbuf without glycin (glycin needs `memfd_create`, kernel 3.17),
+  installed to `/usr/local/lib`. Without it GTK loads no images at all.
+- `pixbufloader-svg.c`: an SVG loader on top of librsvg, for symbolic icons and the wallpaper.
+  Copy the `.so` into `$(pkg-config --variable=gdk_pixbuf_moduledir gdk-pixbuf-2.0)` and run
+  `gdk-pixbuf-query-loaders --update-cache`.
+- `oldkernel-compat.c`: an `LD_PRELOAD` shim for musl calls this kernel rejects
+  (`faccessat2`, `statx`, `AT_NO_AUTOMOUNT`); without it GLib thinks existing files are
+  missing. Install it as `/usr/local/lib/liboldkernel-compat.so`; `chacha-x xfce` preloads
+  it when it is there.
+
+The build commands are at the top of each file. `/etc/X11/chacha/xdg/` holds defaults for
+the small screen (one 20-pixel top panel, small fonts, keyboard shortcuts); anything in
+your own `~/.config/xfce4` wins.
+
+The touchscreen speaks the old multitouch protocol A, which X cannot use, so
+`chacha-touchmouse` turns it into a uinput pointer: the first finger is the pointer, touching
+is the left button. The touch keys under the screen keep working. If the pointer is off,
+run `xinput_calibrator` (`chacha-x xinput_calibrator`) and pass the result as
+`TOUCH_CAL="minx maxx miny maxy" chacha-x xfce`.
+
+Settings for `chacha-x`: `FLUSH_MS=50` refreshes the screen faster (default 100 ms, more
+CPU), `TOUCH_YMIN=N` is the raw Y where the touch-key strip starts (default: from
+`/etc/conf.d/chacha-touchkeys`).
+
 ### Rescue
 
 - Shell without SSH: `nc 172.16.42.1 23` (started before OpenRC).
@@ -219,7 +314,10 @@ channels 1–13): set your own country code there.
 5. OpenRC services that fail on 2.6.35 (`checkpath` through the `/var/run` symlink, ambient
    capabilities) have replacements: `wpa_supplicant-chacha`, `ntpd-legacy`.
 6. The keypad driver has no autorepeat; `chacha-idle` repeats held keys by writing events
-   back into the input device.
+   back into the input device. It also sends no `EV_SYN`, which X's evdev driver waits for,
+   so `chacha-idle` writes one after each key.
+7. msm_fb updates the panel only on `FBIOPAN_DISPLAY`; Xorg's fbdev driver only writes to
+   the mapped framebuffer, so `chacha-fbflush` pans it periodically.
 
 The full engineering log, including dead ends, is in [NOTES.md](NOTES.md); the phone's
 reconnaissance in [recon/SUMMARY.md](recon/SUMMARY.md).
@@ -232,10 +330,13 @@ scripts/                    fetch, build-kernel, build-bootimg, build-rootfs, wr
 kernel/                     patch and .config for Marvellousteam/android_kernel_htc_msm7227@kk
 initramfs/                  /init and the initramfs file list
 config/rootfs-overlay/      files copied onto the rootfs (OpenRC services, chacha-config, ...)
-config/gen-keymap.py        console keymap generator
+config/gen-keymap.py        console keymap generator (--xkb: the same keymap for X)
 config/fbdoom-chacha.patch  fbDOOM changes for the ChaCha (screen, keys)
 config/host-usb-nat.sh      internet for the phone through the computer
-tools-src/                  chacha-idle, chacha-touchkeys, wlpriv, reboot-bootloader (C)
+tools-src/                  chacha-idle, chacha-touchkeys, wlpriv, reboot-bootloader (C);
+                            for X: chacha-fbflush, chacha-touchmouse, and the XFCE helpers
+                            oldkernel-compat.c, pixbufloader-svg.c, build-gdk-pixbuf.sh
+config/rootfs-overlay/etc/X11/chacha/   X keymap, i3 and XFCE defaults (used by chacha-x)
 recon/                      what the phone reported under Android (no identifying data)
 NOTES.md                    engineering log
 ```

@@ -4,6 +4,7 @@
 
 # personal data: partition backups, SD rootfs backup
 /backup/
+/backup-*/
 
 # Broadcom firmware copied from the phone (not redistributable)
 /recon/firmware/

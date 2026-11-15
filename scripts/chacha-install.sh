@@ -5,7 +5,8 @@
 #
 # Steps, in order (each one prints the next):
 #   check       host tools and the phone (Android running, adb + root)
-#   backup      copy the WiFi firmware and the boot/recovery partitions (read-only)
+#   backup      copy the WiFi firmware and the boot/recovery partitions (read-only;
+#               without root: after build, through Alpine booted into RAM)
 #   build       kernel, boot image and SD card rootfs (asks for sudo)
 #   boot        boot Alpine from RAM with "fastboot boot" (nothing is written)
 #   sd-format   create one partition on the SD card        (ERASES the card)
@@ -18,7 +19,8 @@
 set -e
 . "$(dirname "$0")/env.sh"
 
-BACKUP=$TOP/backup
+# BACKUP=dir keeps a second phone's backup apart (restore must use its own)
+BACKUP=${BACKUP:-$TOP/backup}
 BOOT_IMG=$OUT/boot-alpine.img
 BOOT_SIZE=3407872		# mtd2 "boot"
 RECOVERY_SIZE=5242880		# mtd1 "recovery"
@@ -52,17 +54,27 @@ ph() {	# run a command in the Alpine initramfs rescue shell (nc port 23)
 	printf '%s\n' "$1" | timeout "${2:-15}" nc -q 2 "$PHONE" 23
 }
 
+ph_long() {	# ph_long CMD SECONDS: large output; "exit" closes the connection
+	printf '%s; exit\n' "$1" | timeout "$2" nc -q "$2" "$PHONE" 23
+}
+
+has_root() { adb_su id 2>/dev/null | grep -q 'uid=0'; }
+
+# Any line from "fastboot devices" is the phone. HBOOT 1.10 lists "SERIAL<tab>fastboot",
+# but HBOOT 1.13 (or a newer fastboot) leaves the word out, so do not match it.
+in_fastboot() { fastboot devices 2>/dev/null | grep -q .; }
+
 wait_fastboot() {
 	echo "waiting for the phone in fastboot mode (HBOOT shows FASTBOOT USB)..."
 	for _ in $(seq 60); do
-		fastboot devices | grep -q fastboot && return 0
+		in_fastboot && return 0
 		sleep 2
 	done
 	die "no fastboot device (reboot to the bootloader: adb reboot bootloader, or Vol Down + Power)"
 }
 
 to_bootloader() {	# from Android (adb) or Alpine (ssh); else ask the user
-	if fastboot devices | grep -q fastboot; then
+	if in_fastboot; then
 		return
 	elif adb get-state 2>/dev/null | grep -q device; then
 		adb reboot bootloader
@@ -97,7 +109,7 @@ step_check() {
 	echo "all present"
 
 	say "phone"
-	if fastboot devices | grep -q fastboot; then
+	if in_fastboot; then
 		fastboot getvar product 2>&1 | grep -i product || true
 		echo "The phone is in fastboot mode. For the backup it has to run Android: fastboot reboot"
 		exit 0
@@ -107,10 +119,14 @@ step_check() {
 	model=$(adb shell getprop ro.product.device | tr -d '\r')
 	echo "device: $model"
 	[ "$model" = chacha ] || die "this is not an HTC ChaCha (ro.product.device=$model)"
-	adb_su id | grep -q 'uid=0' || die "no root: the backup needs su (rooted Android, e.g. CyanogenMod)"
-	adb_su 'busybox true' >/dev/null 2>&1 && adb_su 'busybox base64 </dev/null' >/dev/null ||
-		die "busybox with base64 is needed on the phone"
-	echo "Android with root and busybox: OK"
+	if has_root; then
+		adb_su 'busybox true' >/dev/null 2>&1 && adb_su 'busybox base64 </dev/null' >/dev/null ||
+			die "busybox with base64 is needed on the phone"
+		echo "Android with root and busybox: OK"
+	else
+		echo "no root: the backup copies the firmware with adb and the partitions"
+		echo "from Alpine started in RAM (build first: build, then backup)"
+	fi
 	echo
 	echo "The bootloader must be unlocked (HTCdev): the HBOOT screen shows *** UNLOCKED ***."
 	echo "S-ON is fine. Check it with: adb reboot bootloader (then fastboot reboot)."
@@ -121,6 +137,7 @@ step_backup() {
 	adb get-state 2>/dev/null | grep -q device || die "no adb device (Android must be running)"
 	[ ! -e "$BACKUP/boot.img" ] || die "$BACKUP/boot.img exists; move the old backup away first"
 	mkdir -p "$BACKUP" "$FIRMWARE_DIR"
+	has_root || { backup_noroot; return; }
 
 	say "WiFi firmware (stays on your disk, it is not redistributable)"
 	for f in fw_bcm4329.bin fw_bcm4329_apsta.bin; do
@@ -147,6 +164,52 @@ step_backup() {
 	echo
 	echo "Backup in $BACKUP (verified against the phone). Keep a copy somewhere safe."
 	next build
+}
+
+# Stock Android has no su: the firmware is world-readable, and the partitions
+# are read by Alpine booted into RAM (nothing is written to the phone).
+backup_noroot() {
+	[ -f "$BOOT_IMG" ] || die "no root: build first (the partitions are read from Alpine in RAM)"
+	say "WiFi firmware with adb (no root needed)"
+	for f in fw_bcm4329.bin fw_bcm4329_apsta.bin; do
+		adb pull /system/etc/firmware/$f "$BACKUP/$f.1" >/dev/null
+		adb pull /system/etc/firmware/$f "$BACKUP/$f.2" >/dev/null
+		cmp -s "$BACKUP/$f.1" "$BACKUP/$f.2" || die "$f: two copies differ, run backup again"
+		mv "$BACKUP/$f.1" "$FIRMWARE_DIR/$f"
+		rm "$BACKUP/$f.2"
+		echo "$f OK"
+	done
+
+	say "boot Alpine from RAM to read the partitions"
+	to_bootloader
+	fastboot boot "$BOOT_IMG"
+	echo "waiting for the rescue shell on $PHONE:23 (no rootfs on the card)..."
+	for _ in $(seq 60); do
+		ph 'echo PING' 3 2>/dev/null | grep -q PING && break
+		sleep 2
+	done
+	ph 'echo PING' 5 | grep -q PING ||
+		die "no rescue shell on $PHONE:23 (host address 172.16.42.2/24? an Alpine card in the phone?)"
+
+	say "boot and recovery partitions (read-only device nodes)"
+	for p in "mtd2ro boot.img $BOOT_SIZE" "mtd1ro recovery.img $RECOVERY_SIZE"; do
+		set -- $p
+		# busybox base64 prints nothing for a device given as an argument
+		ph_long "cat /dev/$1 | base64" 240 | base64 -d > "$BACKUP/$2"
+		size=$(stat -c %s "$BACKUP/$2")
+		[ "$size" = "$3" ] || die "$2: $size bytes, expected $3"
+		want=$(ph "cat /dev/$1 | sha256sum" 60 | cut -d' ' -f1)
+		got=$(sha256sum < "$BACKUP/$2" | cut -d' ' -f1)
+		[ "$want" = "$got" ] || die "$2: checksum mismatch, run backup again"
+		echo "$want  $2" >> "$BACKUP/SHA256SUMS.new"
+		echo "$2 OK ($size bytes)"
+	done
+	mv "$BACKUP/SHA256SUMS.new" "$BACKUP/SHA256SUMS"
+	chmod 600 "$BACKUP"/*
+	echo
+	echo "Backup in $BACKUP (verified against the phone). Keep a copy somewhere safe."
+	echo "The phone still runs Alpine from RAM: a new card needs sd-format and sd-write."
+	next sd-format
 }
 
 step_build() {
@@ -210,7 +273,7 @@ step_flash() {
 	fastboot reboot
 	echo
 	echo "Alpine starts from the card in about 60 s. To check what was written:"
-	echo "  ssh root@$PHONE \"head -c $size /dev/mtd2ro | sha256sum\""
+	echo "  ssh root@$PHONE \"cat /dev/mtd2ro | head -c $size | sha256sum\""
 	echo "  cat $BOOT_IMG.sha256"
 }
 

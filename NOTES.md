@@ -341,3 +341,28 @@ fbDOOM (maximevince/fbDOOM @e52885f) + config/fbdoom-chacha.patch:
 - chacha-ssh: ~/.config/chacha-ssh/servers (TSV, 0600, plain-text passwords), sshpass -e,
   StrictHostKeyChecking=accept-new. Tested: add, connect (127.0.0.1, refused as expected), delete.
 - dialog and sshpass added to ROOTFS_PACKAGES.
+
+## Second phone, X with i3 and XFCE (2026-11)
+
+- Second phone: stock Android after a factory reset, HBOOT 1.13, S-ON, no root. Unlocked
+  through htcdev.com (identifier token → Unlock_code.bin → `fastboot flash unlocktoken`).
+  `fastboot devices` on it prints no "fastboot" word, so the install script now treats any
+  line as the phone (`in_fastboot`). Backup without root: firmware with `adb pull`, partitions
+  from Alpine in RAM through the rescue shell (`cat /dev/mtdNro | base64`; busybox base64
+  prints nothing for a device given as an argument; this host's nc has no `-N`, so the
+  command ends with `exit`). `BACKUP=dir` keeps the second phone's backup apart.
+- Its CID is Vodafone FR (VODAP204) but the keys are QWERTY; the board file swapped letters
+  by CID. Now the swaps for SKU_FRA/SKU_GER only apply when HBOOT's keycaps is not "qwerty".
+- X: no DRM, so no Wayland/sway; Xorg fbdev works. msm_fb only shows pans → chacha-fbflush
+  (FBIOPAN_DISPLAY every 100 ms). The keypad sends no EV_SYN, X evdev held keys back until
+  the next event → chacha-idle writes SYN_REPORT after each key. GrabDevice off so chacha-idle
+  (power key, repeat, wake) keeps seeing keys. No udev: chacha-x writes xorg.conf with the
+  current /dev/input/eventN paths.
+- XKB keymap generated from the console keymap (gen-keymap.py --xkb); Facebook key = Super
+  for i3, keys without symbols are left out (Xorg rejects them).
+- Touchscreen (cy8c, protocol A only) → chacha-touchmouse uinput pointer, raw values,
+  scaled by evdev "Calibration".
+- XFCE on 2.6.35 with current Alpine: glycin (gdk-pixbuf, librsvg) needs memfd_create →
+  gdk-pixbuf rebuilt without glycin into /usr/local/lib plus an own SVG loader module;
+  musl's faccessat(AT_SYMLINK_NOFOLLOW) needs faccessat2 and the kernel rejects
+  AT_NO_AUTOMOUNT → oldkernel-compat LD_PRELOAD shim (xfdesktop "File exists" error).

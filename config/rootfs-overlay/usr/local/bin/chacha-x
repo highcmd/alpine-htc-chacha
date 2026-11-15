@@ -1,0 +1,126 @@
+#!/bin/sh
+# chacha-x [PROGRAM [ARGS]]: X on the ChaCha's framebuffer; the default program
+# is i3, and closing the program ends X. Works from the console and over SSH.
+#   chacha-x xterm     first test
+#   chacha-x xfce      XFCE desktop, the touchscreen is the mouse
+#   FLUSH_MS=50 chacha-x     screen refresh interval (default 100 ms)
+#   TOUCH_CAL="minx maxx miny maxy"   raw touchscreen values at the screen edges
+#   TOUCH_YMIN=N       raw Y where the touch key strip starts (default: the -y
+#                      of chacha-touchkeys); TOUCH_YMIN=2000 for xinput_calibrator
+# Needs: apk add xorg-server xf86-video-fbdev xf86-input-evdev xinit
+#                xterm font-misc-misc font-alias i3wm i3status dmenu
+#   XFCE: apk add xfce4 xfce4-terminal dbus dbus-x11 adwaita-icon-theme, then
+#         from tools-src: build-gdk-pixbuf.sh, pixbufloader-svg.c and
+#         oldkernel-compat.c (Alpine's GTK stack needs a newer kernel)
+ETC=/etc/X11/chacha
+CONF=/tmp/chacha-xorg.conf
+
+# Session side: started by xinit below
+if [ "$1" = --session ]; then
+	shift
+	xkbcomp -w0 $ETC/keymap.xkb "$DISPLAY"
+	export XENVIRONMENT=$ETC/Xresources
+	if [ "$1" = i3 ]; then
+		exec i3 -c $ETC/i3.config
+	fi
+	if [ "$1" = xfce ]; then
+		# Defaults for the small screen; the user's ~/.config wins
+		export XDG_CONFIG_DIRS=$ETC/xdg:/etc/xdg
+		# GLib file checks need a newer kernel, see oldkernel-compat.c
+		[ -f /usr/local/lib/liboldkernel-compat.so ] &&
+			export LD_PRELOAD=/usr/local/lib/liboldkernel-compat.so
+		exec dbus-launch --exit-with-session xfce4-session
+	fi
+	exec "$@"
+fi
+
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+command -v xinit >/dev/null || { sed -n '6,7p' "$0"; exit 1; }
+
+event_of() {	# event_of NAME -> /dev/input/eventN
+	awk -v want="N: Name=\"$1\"" '$0 == want { f = 1 }
+		f && /^H:/ { if (match($0, /event[0-9]+/)) print "/dev/input/" substr($0, RSTART, RLENGTH); exit }' \
+		/proc/bus/input/devices
+}
+
+input_section() {	# input_section ID DEVICE
+	cat <<-EOF
+	Section "InputDevice"
+		Identifier "$1"
+		Driver "evdev"
+		Option "Device" "$2"
+		# chacha-idle must keep seeing the keys: power key, wake, repeat
+		Option "GrabDevice" "off"
+	EndSection
+	EOF
+}
+
+# The touchscreen as a pointer (protocol A, which X cannot use directly)
+touchmouse=
+TOUCHKEYS_ARGS=
+[ -f /etc/conf.d/chacha-touchkeys ] && . /etc/conf.d/chacha-touchkeys
+ymin=$(echo "$TOUCHKEYS_ARGS" | sed -n 's/.*-y *\([0-9]*\).*/\1/p')
+ymin=${TOUCH_YMIN:-${ymin:-700}}
+case "$1" in xfce|xinput_calibrator) tm_wanted=1 ;; *) tm_wanted= ;; esac
+if [ -n "$tm_wanted" ] && command -v chacha-touchmouse >/dev/null; then
+	chacha-touchmouse -y "$ymin" &
+	tm=$!
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		touchmouse=$(event_of chacha-touchmouse)
+		[ -n "$touchmouse" ] && break
+		sleep 0.2
+	done
+fi
+
+keypad=$(event_of chacha-keypad)
+touchkeys=$(event_of chacha-touchkeys)
+[ -n "$keypad" ] || { echo "no chacha-keypad input device"; exit 1; }
+
+# The event numbers can change, and there is no udev to find the devices
+{
+	input_section keypad "$keypad"
+	[ -n "$touchkeys" ] && input_section touchkeys "$touchkeys"
+	[ -n "$touchmouse" ] && cat <<-EOF
+	Section "InputDevice"
+		Identifier "touchmouse"
+		Driver "evdev"
+		Option "Device" "$touchmouse"
+		Option "Calibration" "${TOUCH_CAL:-17 1007 22 $((ymin - 1))}"
+	EndSection
+	EOF
+	cat <<-EOF
+	Section "Device"
+		Identifier "fb"
+		Driver "fbdev"
+		Option "fbdev" "/dev/fb0"
+	EndSection
+	Section "Screen"
+		Identifier "screen"
+		Device "fb"
+	EndSection
+	Section "ServerLayout"
+		Identifier "chacha"
+		Screen "screen"
+		InputDevice "keypad" "CoreKeyboard"
+		$([ -n "$touchkeys" ] && echo 'InputDevice "touchkeys" "SendCoreEvents"')
+		$([ -n "$touchmouse" ] && echo 'InputDevice "touchmouse" "CorePointer"')
+		Option "AutoAddDevices" "off"
+		Option "AutoAddGPU" "off"
+	EndSection
+	# No usable GL: the GPU needs Android's libraries
+	Section "Module"
+		Disable "glx"
+	EndSection
+	EOF
+} > $CONF
+
+chacha-fbflush -i "${FLUSH_MS:-100}" &
+flush=$!
+trap 'kill $flush $tm 2>/dev/null' EXIT INT TERM
+
+# xinit returns to the old virtual terminal, which redraws the console
+[ $# -gt 0 ] || set -- i3
+
+cursor=-nocursor
+[ -n "$touchmouse" ] && cursor=
+xinit "$(realpath "$0")" --session "$@" -- /usr/bin/Xorg :0 vt7 -config $CONF -nolisten tcp $cursor
