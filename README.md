@@ -114,6 +114,25 @@ Internet for the phone over USB (after each reboot of the computer):
 `sudo config/host-usb-nat.sh`. The phone's USB route has metric 500, so WiFi wins when
 it is connected.
 
+### Building in Docker
+
+The `build` step can run in a container instead, on any Linux host with Docker; the host
+then needs only `adb`, `fastboot` and `nc` for the other steps. Run `backup` first: the
+build needs the WiFi firmware in `recon/firmware/`.
+
+```sh
+docker build -t chacha-build .
+docker run --rm --privileged -v "$PWD":/src \
+    -v ~/.ssh/id_ed25519.pub:/key.pub:ro -e AUTHORIZED_KEYS=/key.pub chacha-build
+```
+
+The results land in `out/` and `work/` of your checkout, owned by you. `--privileged` is
+needed because the rootfs step uses a chroot with `/dev` and `/proc`, a loop mount, and
+qemu through binfmt_misc. If the host has no `qemu-arm` binfmt entry, the container
+registers one; binfmt_misc is shared with the host, so it stays until the host reboots. Any
+other command runs the same way, e.g. `... chacha-build scripts/build-kernel.sh`, or
+`... -it chacha-build bash` for a shell. Tested on Debian 13 with Docker 29.
+
 ### What the steps do
 
 1. **backup** copies `/system/etc/firmware/fw_bcm4329*.bin` to `recon/firmware/` and the
@@ -333,6 +352,7 @@ config/rootfs-overlay/      files copied onto the rootfs (OpenRC services, chach
 config/gen-keymap.py        console keymap generator (--xkb: the same keymap for X)
 config/fbdoom-chacha.patch  fbDOOM changes for the ChaCha (screen, keys)
 config/host-usb-nat.sh      internet for the phone through the computer
+Dockerfile, docker/          build environment (see "Building in Docker")
 tools-src/                  chacha-idle, chacha-touchkeys, wlpriv, reboot-bootloader (C);
                             for X: chacha-fbflush, chacha-touchmouse, and the XFCE helpers
                             oldkernel-compat.c, pixbufloader-svg.c, build-gdk-pixbuf.sh
